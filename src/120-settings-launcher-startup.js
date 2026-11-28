@@ -1,6 +1,6 @@
 
-  function showPageSettings() {
-    const body = showPanel("浏览体验", true);
+  function showPageSettings(initialTab, onBack = true, pickedTitle = "") {
+    const body = showPanel("浏览体验", onBack);
     const status = createElement("p", "", "wfr-muted wfr-browse-status");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
@@ -8,8 +8,23 @@
     tabList.setAttribute("role", "tablist");
     tabList.setAttribute("aria-label", "浏览体验分类");
     const tabs = [];
+    customSidebarTitles = readCustomSidebarTitles() || customSidebarTitles;
+    for (const { property, key } of SIDEBAR_BUILTINS.values()) {
+      pageCleanupPreferences[property] = loadPageCleanupPreference(key);
+    }
+    pageCleanupPreferences.hideRightSidebar = loadPageCleanupPreference(HIDE_RIGHT_SIDEBAR_KEY);
+    applyPageCleanupStyles();
+    let rememberedTab = "feed";
+    try {
+      rememberedTab = GM_getValue(BROWSE_TAB_KEY, "feed");
+    } catch (_) {
+      // Browsing settings stay accessible if the navigation preference is unreadable.
+    }
 
     function selectBrowseTab(tab) {
+      if (rememberedTab !== tab.id && savePageCleanupPreference(BROWSE_TAB_KEY, tab.id).ok) {
+        rememberedTab = tab.id;
+      }
       for (const candidate of tabs) {
         const isSelected = candidate === tab;
         candidate.button.setAttribute(
@@ -21,20 +36,17 @@
       }
     }
 
-    function createBrowseTab(id, labelText, selected) {
+    function createBrowseTab(id, labelText) {
       const button = createElement("button", labelText, "wfr-browse-tab");
       button.type = "button";
       button.id = `wfr-browse-tab-${id}`;
       button.setAttribute("role", "tab");
       button.setAttribute("aria-controls", `wfr-browse-panel-${id}`);
-      button.setAttribute("aria-selected", selected ? "true" : "false");
       const panel = createElement("section", null, "wfr-browse-panel");
       panel.id = `wfr-browse-panel-${id}`;
       panel.setAttribute("role", "tabpanel");
       panel.setAttribute("aria-labelledby", button.id);
-      panel.hidden = !selected;
-      button.setAttribute("tabindex", selected ? "0" : "-1");
-      const tab = { button, panel };
+      const tab = { id, button, panel };
       tabs.push(tab);
       button.addEventListener("click", () => selectBrowseTab(tab));
       // The tab roles promise arrow-key movement; only the selected tab is in
@@ -56,10 +68,17 @@
       return panel;
     }
 
-    const feedPanel = createBrowseTab("feed", "信息流", true);
-    const enhancementPanel = createBrowseTab("enhancement", "增强", false);
-    const cleanupPanel = createBrowseTab("cleanup", "净化", false);
-    body.append(tabList, status, feedPanel, enhancementPanel, cleanupPanel);
+    const feedPanel = createBrowseTab("feed", "信息流");
+    const enhancementPanel = createBrowseTab("enhancement", "增强");
+    const cleanupPanel = createBrowseTab("cleanup", "净化");
+    selectBrowseTab(tabs.find((tab) => tab.id === (initialTab || rememberedTab)) || tabs[0]);
+    body.append(tabList, feedPanel, enhancementPanel, cleanupPanel);
+    const dependentDescriptions = [];
+    let lastToggleFeedback = null;
+
+    function refreshToggleHints() {
+      for (const refresh of dependentDescriptions) refresh();
+    }
 
     function appendPreferenceToggle(container, options) {
       const label = createElement(
@@ -74,13 +93,42 @@
       input.checked = options.read() === true;
       input.setAttribute("aria-label", options.label);
       label.append(input, createElement("span", options.label));
+      const indent = options.suboption ? " wfr-suboption-description" : "";
+      const feedback = createElement("p", "", "wfr-setting-feedback" + indent);
+      feedback.id = "wfr-feedback-" + options.key;
+      feedback.setAttribute("role", "status");
+      container.append(label, feedback);
+      const describedBy = [feedback.id];
+      if (options.description || options.deferredHint) {
+        const description = createElement("p", "", "wfr-muted wfr-setting-description" + indent);
+        description.id = "wfr-description-" + options.key;
+        const refresh = () => {
+          const message = options.deferredHint?.() || options.description || "";
+          if (description.textContent !== message) description.textContent = message;
+        };
+        if (options.deferredHint) {
+          description.setAttribute("aria-live", "polite");
+          dependentDescriptions.push(refresh);
+        }
+        refresh();
+        container.append(description);
+        describedBy.push(description.id);
+      }
+      input.setAttribute("aria-describedby", describedBy.join(" "));
+
+      function report(text, failed = false) {
+        if (lastToggleFeedback && lastToggleFeedback !== feedback) lastToggleFeedback.textContent = "";
+        lastToggleFeedback = feedback;
+        feedback.className = "wfr-setting-feedback" + indent + (failed ? " wfr-error" : " wfr-muted");
+        feedback.textContent = text;
+      }
       input.addEventListener("change", () => {
         const previous = options.read();
         const next = input.checked === true;
         const saved = savePageCleanupPreference(options.key, next);
         if (!saved.ok) {
           input.checked = previous;
-          status.textContent = options.saveErrorText;
+          report(options.saveErrorText, true);
           return;
         }
         options.write(next);
@@ -92,7 +140,7 @@
               savePageCleanupPreference(options.key, previous);
               input.checked = previous;
               if (typeof options.recover === "function") options.recover(previous);
-              status.textContent = options.applyErrorText;
+              report(options.applyErrorText, true);
               return;
             }
           } catch (_) {
@@ -106,28 +154,18 @@
                 // Preferences remain fail-closed if presentation recovery also fails.
               }
             }
-            status.textContent = options.applyErrorText;
+            report(options.applyErrorText, true);
             return;
           }
         }
-        status.textContent = options.successText(next);
+        refreshToggleHints();
+        report(options.deferredHint?.() ? "" : options.successText(next));
       });
-      container.append(label);
-      if (options.description) {
-        container.append(
-          createElement(
-            "p",
-            options.description,
-            options.suboption
-              ? "wfr-muted wfr-setting-description wfr-suboption-description"
-              : "wfr-muted wfr-setting-description"
-          )
-        );
-      }
+      return input;
     }
 
     function appendToggle(container, labelText, key, property, description) {
-      appendPreferenceToggle(container, {
+      return appendPreferenceToggle(container, {
         label: labelText,
         key,
         read: () => pageCleanupPreferences[property],
@@ -136,14 +174,22 @@
         },
         apply: () => {
           applyPageCleanupStyles();
+          refreshSidebarControls();
         },
         recover: () => {
           applyPageCleanupStyles();
+          refreshSidebarControls();
         },
         saveErrorText: "页面净化偏好未能保存，微博页面未改变。",
         applyErrorText: "页面净化偏好未能应用，微博页面未改变。",
-        successText: (next) =>
-          next ? "已隐藏所选页面组件。" : "已恢复所选页面组件。",
+        successText: (next) => next ? "已隐藏所选页面组件。" : "已恢复所选页面组件。",
+        deferredHint: (key === HIDE_HOT_SEARCH_KEY || key === HIDE_SUGGESTED_PEOPLE_KEY)
+          ? () => {
+              if (!pageCleanupPreferences.hideRightSidebar) return "";
+              return pageCleanupPreferences[property]
+                ? "恢复右侧栏后仍会隐藏此模块。" : "恢复右侧栏后会显示此模块。";
+            }
+          : undefined,
         description,
       });
     }
@@ -200,12 +246,9 @@
       recover: applyFeedFilterPreferences,
       saveErrorText: "强力过滤偏好未能保存。",
       applyErrorText: "强力过滤规则未能应用，微博内容未改变。",
-      successText: (next) =>
-        next
-          ? pageCleanupPreferences.hideLatestRecommended
-            ? "已启用强力推广过滤。"
-            : "已保存强力规则偏好；启用上方推广过滤后才会生效。"
-          : "已停用强力规则，精确“荐读”规则保持不变。",
+      deferredHint: () => pageCleanupPreferences.strongFeedPromotionFilter && !pageCleanupPreferences.hideLatestRecommended
+        ? "开启上方的推广过滤后，强力规则才会生效。" : "",
+      successText: (next) => next ? "已启用强力推广过滤。" : "已停用强力规则。",
       description: "额外识别推荐、广告等推广标签和明确广告模块。",
     });
 
@@ -353,12 +396,9 @@
       },
       saveErrorText: "角落统计设置未能保存。",
       applyErrorText: "角落统计设置未能应用。",
-      successText: (next) =>
-        next
-          ? usageEnabledPreference
-            ? "已显示今日统计。"
-            : "角落统计已准备；开启使用统计后显示。"
-          : "已隐藏角落统计。",
+      deferredHint: () => usageCornerPreference && !usageEnabledPreference
+        ? "开启使用统计后，页面角落才会显示今日统计。" : "",
+      successText: (next) => next ? "已显示今日统计。" : "已隐藏角落统计。",
       description: "开启记录后，可在页面角落显示今日分钟数和浏览数量。",
     });
 
@@ -378,12 +418,18 @@
     enhancementPanel.append(usageActions);
 
     cleanupPanel.append(createElement("h3", "侧栏"));
-    appendToggle(
+    const hotSearchInput = appendToggle(
       cleanupPanel,
       "隐藏微博热搜",
       HIDE_HOT_SEARCH_KEY,
       "hideHotSearch",
       "隐藏右侧热搜模块，可随时恢复。"
+    );
+    const suggestedPeopleInput = appendToggle(
+      cleanupPanel,
+      "隐藏「你可能感兴趣的人」",
+      HIDE_SUGGESTED_PEOPLE_KEY,
+      "hideSuggestedPeople"
     );
     appendToggle(
       cleanupPanel,
@@ -392,6 +438,74 @@
       "hideRightSidebar",
       "隐藏热搜、推荐、创作者中心等整个右侧区域。"
     );
+    const pickActions = createElement("div", null, "wfr-actions");
+    const pickButton = createElement("button", "选择要隐藏的模块", "wfr-button");
+    pickButton.type = "button";
+    pickButton.addEventListener("click", () =>
+      startSidebarPicker((title) => showPageSettings("cleanup", onBack, title))
+    );
+    const pickHint = createElement("span", "显示右侧栏后即可点选卡片。", "wfr-muted");
+    pickActions.append(pickButton, pickHint);
+    const hiddenModules = createElement("details", null, "wfr-hidden-modules");
+    const listSummary = createElement("summary");
+    const hiddenList = createElement("div");
+    hiddenModules.append(listSummary, hiddenList);
+    cleanupPanel.append(pickActions, hiddenModules, status);
+
+    async function restoreModule(title, button) {
+      button.disabled = true;
+      const saved = await setSidebarTitleHidden(title, false);
+      if (!panelRoot?.contains(body)) return;
+      if (!saved) {
+        button.disabled = false;
+        const wasUndo = button.parentNode === status;
+        status.textContent = `未能恢复「${title}」，请重试。`;
+        if (wasUndo) {
+          status.append(button);
+          button.focus();
+        }
+        return;
+      }
+      hotSearchInput.checked = pageCleanupPreferences.hideHotSearch;
+      suggestedPeopleInput.checked = pageCleanupPreferences.hideSuggestedPeople;
+      if (lastToggleFeedback) lastToggleFeedback.textContent = "";
+      refreshToggleHints();
+      refreshSidebarControls();
+      status.textContent = pageCleanupPreferences.hideRightSidebar
+        ? `已取消屏蔽「${title}」，恢复右侧栏后会显示。`
+        : `已恢复「${title}」。`;
+      if (!hiddenModules.hidden) listSummary.focus();
+      else if (!pickButton.disabled) pickButton.focus();
+      else hotSearchInput.focus();
+    }
+
+    function refreshSidebarControls() {
+      pickButton.disabled = pageCleanupPreferences.hideRightSidebar;
+      pickHint.hidden = !pickButton.disabled;
+      const titles = hiddenSidebarTitles();
+      if (pickedTitle && !titles.has(pickedTitle)) status.textContent = "";
+      listSummary.textContent = `已隐藏模块（${titles.size}）`;
+      hiddenModules.hidden = titles.size === 0;
+      clearNode(hiddenList);
+      for (const title of titles) {
+        const row = createElement("div", null, "wfr-hidden-module");
+        const restore = createElement("button", "恢复", "wfr-button");
+        restore.type = "button";
+        restore.setAttribute("aria-label", `恢复「${title}」`);
+        restore.addEventListener("click", () => restoreModule(title, restore));
+        row.append(createElement("span", title), restore);
+        hiddenList.append(row);
+      }
+    }
+    refreshSidebarControls();
+    if (pickedTitle) {
+      status.textContent = `已隐藏「${pickedTitle}」。`;
+      const undo = createElement("button", "撤销", "wfr-button");
+      undo.type = "button";
+      undo.addEventListener("click", () => restoreModule(pickedTitle, undo));
+      status.append(undo);
+      undo.focus();
+    }
 
     cleanupPanel.append(createElement("h3", "顶部导航"));
     appendToggle(
@@ -445,6 +559,35 @@
     }
   }
 
+  function createProjectLink(label, href, iconPath) {
+    const link = createElement("a", null, "wfr-project-link");
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = label;
+    link.setAttribute("aria-label", `${label}（在新标签页打开）`);
+    const svgNamespace = "http://www.w3.org/2000/svg";
+    const icon = document.createElementNS(svgNamespace, "svg");
+    icon.setAttribute("viewBox", "0 0 24 24");
+    icon.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svgNamespace, "path");
+    path.setAttribute("d", iconPath);
+    icon.append(path);
+    link.append(icon);
+    return link;
+  }
+
+  function createHomeShortcut(label, description, onOpen) {
+    const section = createElement("section", null, "wfr-home-module wfr-home-shortcut");
+    const heading = createElement("h3", null, "wfr-home-module-title");
+    const button = createElement("button", label, "wfr-home-shortcut-button");
+    button.type = "button";
+    button.addEventListener("click", onOpen);
+    heading.append(button);
+    section.append(heading, description);
+    return section;
+  }
+
   function showToolkitHome(viewState) {
     // Only a refresh of an already open home passes state; the launcher, the
     // script menu and every back action open it from the top.
@@ -487,10 +630,9 @@
     const allSection = createElement(
       "section",
       null,
-      "wfr-home-module wfr-home-shortcut wfr-home-all-update"
+      "wfr-home-module wfr-home-all-update"
     );
-    const allTitle = createElement("h3", null, "wfr-home-module-title");
-    allTitle.append(createElement("strong", "一键全部更新"));
+    const allTitle = createElement("h3", "关注与粉丝", "wfr-home-module-title");
     const allActions = createElement("div", null, "wfr-actions");
     const allUpdateButton = createElement(
       "button",
@@ -517,7 +659,7 @@
         "p",
         allRunning
           ? "正在按顺序更新关系雷达与粉丝快照…"
-          : "依次更新关系雷达（可见关注）与粉丝快照（可见粉丝）。",
+          : "依次更新可见关注列表和粉丝快照。",
         "wfr-muted wfr-home-description"
       ),
       allActions
@@ -535,13 +677,19 @@
         else showToolkitHome();
       }
     );
+    const lastUpdate = lastManualUpdateByOwner.get(uidResult.uid);
+    if (lastUpdate && ![unseenManualAllResult, unseenManualRadarResult, unseenManualFollowerResult]
+      .some((unseen) => unseen?.result === lastUpdate.result)) {
+      const replay = createElement("button", "回看上次手动更新", "wfr-button");
+      replay.type = "button";
+      replay.addEventListener("click", () => lastManualUpdateByOwner.get(uidResult.uid).open());
+      allActions.append(replay);
+    }
     grid.append(allSection);
 
     const radarSection = createElement("section", null, "wfr-home-module");
     grid.append(radarSection);
-    const moduleTitle = createElement("h3", null, "wfr-home-module-title");
-    moduleTitle.append(createElement("strong", "关系雷达"));
-    radarSection.append(moduleTitle);
+    radarSection.append(createElement("h3", "关系雷达", "wfr-home-module-title"));
     if (!loaded.ok) {
       radarSection.append(
         createElement(
@@ -558,9 +706,16 @@
         radarSection,
         "上次成功更新",
         snapshot ? formatTime(snapshot.capturedAt) : "尚未建立快照"
-      );
+      ).classList.add("wfr-home-time");
       addLine(radarSection, "API 可见关注", snapshot ? snapshot.visibleCount : "—");
-      addLine(radarSection, "未读事件", unread);
+      const unreadValue = addLine(radarSection, "未读事件", unread > 0 ? "" : 0);
+      if (unread > 0) {
+        const unreadButton = createElement("button", String(unread), "wfr-unread-link");
+        unreadButton.type = "button";
+        unreadButton.setAttribute("aria-label", `查看 ${unread} 条未读关系事件`);
+        unreadButton.addEventListener("click", () => viewEvents(true));
+        unreadValue.append(unreadButton);
+      }
       if (!snapshot) {
         radarSection.append(
           createElement("p", "首次更新建立基线，下次开始记录变化。", "wfr-muted wfr-home-hint")
@@ -581,14 +736,14 @@
     const updateButton = createElement(
       "button",
       radarRunning ? "查看进度" : autoRadarRunning ? "自动更新中…" : "立即更新",
-      "wfr-button wfr-primary"
+      "wfr-button"
     );
     if (!radarRunning && anyTaskBusy) {
       updateButton.disabled = true;
     }
-    const eventsButton = createElement("button", "查看事件", "wfr-button");
-    const overviewButton = createElement("button", "关系概览", "wfr-button");
-    const statusButton = createElement("button", "查看状态", "wfr-button");
+    const eventsButton = createElement("button", "查看事件", "wfr-button wfr-home-text-button");
+    const overviewButton = createElement("button", "关系概览", "wfr-button wfr-home-text-button");
+    const statusButton = createElement("button", "查看状态", "wfr-button wfr-home-text-button");
     const exportButton = createElement("button", "导出备份", "wfr-button");
     const restoreButton = createElement("button", "恢复备份", "wfr-button");
     const autoSettingsButton = createElement(
@@ -647,9 +802,7 @@
 
     const followerSection = createElement("section", null, "wfr-home-module");
     grid.append(followerSection);
-    const followerModuleTitle = createElement("h3", null, "wfr-home-module-title");
-    followerModuleTitle.append(createElement("strong", "粉丝变化"));
-    followerSection.append(followerModuleTitle);
+    followerSection.append(createElement("h3", "粉丝变化", "wfr-home-module-title"));
     const followerLoaded = loadFollowerState(uidResult.uid);
     if (!followerLoaded.ok) {
       followerSection.append(
@@ -665,7 +818,7 @@
         followerSection,
         "上次成功更新",
         followerSnapshot ? formatTime(followerSnapshot.capturedAt) : "尚未建立快照"
-      );
+      ).classList.add("wfr-home-time");
       addLine(
         followerSection,
         "API 可见粉丝",
@@ -692,7 +845,7 @@
         : autoFollowerRunning
           ? "自动更新中…"
           : "更新粉丝快照",
-      "wfr-button wfr-primary"
+      "wfr-button"
     );
     if (!followerRunning && anyTaskBusy) {
       followerUpdateButton.disabled = true;
@@ -700,12 +853,12 @@
     const followerEventsButton = createElement(
       "button",
       "查看粉丝变化",
-      "wfr-button"
+      "wfr-button wfr-home-text-button"
     );
     const followerHygieneButton = createElement(
       "button",
       "粉丝体检",
-      "wfr-button"
+      "wfr-button wfr-home-text-button"
     );
     followerUpdateButton.type = "button";
     followerEventsButton.type = "button";
@@ -742,47 +895,18 @@
     followerSection.append(followerActions);
 
     // Always reachable from Home, whatever the profile-page option is set to.
-    const friendNotesSection = createElement("section", null, "wfr-home-module wfr-home-shortcut");
-    const friendNotesTitle = createElement("h3", null, "wfr-home-module-title");
-    friendNotesTitle.append(createElement("strong", "友人档案"));
-    friendNotesSection.append(friendNotesTitle);
-    friendNotesSection.append(
-      createElement("p", "用私人备注与标签，记住昵称背后的人。", "wfr-muted wfr-home-description")
-    );
     const friendNotesLoaded = loadFriendNotesState(uidResult.uid);
-    if (!friendNotesLoaded.ok) {
-      friendNotesSection.append(
-        createElement("p", "友人档案本地数据无法读取。", "wfr-error")
-      );
-    } else {
-      addLine(
-        friendNotesSection,
-        "已保存档案",
-        Object.keys(friendNotesLoaded.state.notes).length
-      );
-    }
-    const friendNotesActions = createElement("div", null, "wfr-actions");
-    const friendNotesButton = createElement("button", "友人档案", "wfr-button");
-    friendNotesButton.type = "button";
-    friendNotesButton.addEventListener("click", () => showFriendNotesManager());
-    friendNotesActions.append(friendNotesButton);
-    friendNotesSection.append(friendNotesActions);
-    grid.append(friendNotesSection);
-
-    const browseSection = createElement("section", null, "wfr-home-module wfr-home-shortcut");
-    const browseTitle = createElement("h3", null, "wfr-home-module-title");
-    browseTitle.append(createElement("strong", "浏览体验"));
-    const browseActions = createElement("div", null, "wfr-actions");
-    const browseButton = createElement("button", "浏览体验", "wfr-button");
-    browseButton.type = "button";
-    browseButton.addEventListener("click", showPageSettings);
-    browseActions.append(browseButton);
-    browseSection.append(
-      browseTitle,
-      createElement("p", "信息流、主页增强与页面净化，按你的习惯开启。", "wfr-muted wfr-home-description"),
-      browseActions
+    const notesSummary = friendNotesLoaded.ok
+      ? createElement("p", `已保存 ${Object.keys(friendNotesLoaded.state.notes).length} 份档案 · 私人备注与标签`, "wfr-muted wfr-home-description")
+      : createElement("p", "友人档案本地数据无法读取。", "wfr-error wfr-home-description");
+    grid.append(
+      createHomeShortcut("友人档案", notesSummary, () => showFriendNotesManager()),
+      createHomeShortcut(
+        "浏览体验",
+        createElement("p", "信息流、主页增强与页面净化", "wfr-muted wfr-home-description"),
+        () => showPageSettings()
+      )
     );
-    grid.append(browseSection);
 
     const tools = createElement("section", null, "wfr-home-tools");
     tools.append(createElement("h3", "备份与设置", "wfr-home-module-title"));
@@ -791,12 +915,21 @@
     tools.append(toolActions);
     body.append(tools);
 
+    const footer = createElement("footer", null, "wfr-home-footer");
+    // GitHub and Greasy Fork marks from Simple Icons (CC0).
+    footer.append(
+      createProjectLink(
+        "GitHub 项目主页",
+        "https://github.com/Berunkasuteru/weibo-toolkit",
+        "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"
+      ),
+      createProjectLink(
+        "Greasy Fork 脚本主页",
+        "https://greasyfork.org/scripts/591269-weibo-toolkit-friend-radar",
+        "M5.89 2.227a.28.28 0 0 1 .266.076l5.063 5.062c.54.54.509 1.652-.031 2.192l8.771 8.77c1.356 1.355-.36 3.097-1.73 1.728l-8.772-8.77c-.54.54-1.651.571-2.191.031l-5.063-5.06c-.304-.304.304-.911.608-.608l3.714 3.713L7.59 8.297 3.875 4.582c-.304-.304.304-.911.607-.607l3.715 3.714 1.067-1.066L5.549 2.91c-.228-.228.057-.626.342-.683ZM12 0C5.374 0 0 5.375 0 12s5.374 12 12 12c6.625 0 12-5.375 12-12S18.625 0 12 0Z"
+      )
+    );
     if (bundledReleaseVersionsThrough(APP_VERSION).length > 0) {
-      const changelogFooter = createElement(
-        "p",
-        null,
-        "wfr-changelog-footer wfr-muted"
-      );
       const changelogButton = createElement(
         "button",
         `v${APP_VERSION} · 更新记录`,
@@ -806,9 +939,9 @@
       changelogButton.addEventListener("click", () => {
         showUpdateHistory(APP_VERSION);
       });
-      changelogFooter.append(changelogButton);
-      body.append(changelogFooter);
+      footer.append(changelogButton);
     }
+    body.append(footer);
     if (initialScrollTop > 0) body.scrollTop = initialScrollTop;
   }
 
@@ -939,10 +1072,22 @@
       .wfr-browse-panel[hidden] { display: none; }
       .wfr-setting-label { margin: 16px 0 5px; font-weight: 500; }
       .wfr-setting-description { margin: 0 0 16px; padding-left: 23px; font-size: 13px; line-height: 1.65; }
+      .wfr-setting-feedback { margin: 0 0 4px; padding-left: 23px; font-size: 13px; line-height: 1.5; }
+      .wfr-setting-feedback:empty, .wfr-setting-description:empty { display: none; }
       .wfr-suboption { margin-left: 22px; }
       .wfr-suboption-description { margin-left: 22px; }
       .wfr-browse-status { margin: 8px 0 12px; }
       .wfr-browse-status:empty { display: none; }
+      .wfr-hidden-modules { margin: 12px 0; }
+      .wfr-hidden-modules summary { cursor: pointer; }
+      .wfr-hidden-module { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; }
+      .wfr-hidden-module span { overflow-wrap: anywhere; }
+      .wfr-sidebar-picker { position: fixed; z-index: 2147483647; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; flex-wrap: wrap; width: max-content; max-width: calc(100vw - 32px); box-sizing: border-box; align-items: center; gap: 8px; padding: 12px 16px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); background: var(--wfr-panel-bg); color: var(--wfr-panel-text); box-shadow: var(--wfr-panel-shadow); font: 14px/1.5 var(--wfr-sans); }
+      .wfr-sidebar-picker select { max-width: 100%; }
+      #__sidebar [data-wfr-sidebar-hidden] { display: none !important; }
+      #__sidebar [data-wfr-sidebar-pickable] { outline: 2px dashed #e38715 !important; outline-offset: -2px; }
+      #__sidebar [data-wfr-sidebar-pickable]:is(:hover, :focus-within) { outline-style: solid !important; }
+      #__sidebar [data-wfr-sidebar-pickable], #__sidebar [data-wfr-sidebar-pickable] * { cursor: crosshair !important; }
       .wfr-event-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 14px; }
       .wfr-event-list[hidden] { display: none; }
       .wfr-event { min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); padding: 14px 16px; background: var(--wfr-card-bg); transition: border-color 120ms ease; }
@@ -994,32 +1139,54 @@
       .wfr-selection-row .wfr-button:first-child + .wfr-selection-count { margin-right: auto; }
       .wfr-confirm-list { max-height: 190px; overflow-y: auto; margin: 6px 0 10px; padding: 6px 8px 6px 26px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); }
       .wfr-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+      .wfr-actions[hidden] { display: none; }
+      .wfr-scan-details { margin: 12px 0; }
+      .wfr-scan-details > summary { width: fit-content; color: var(--wfr-muted); cursor: pointer; }
+      .wfr-empty > p { margin: 0 0 10px; }
       .wfr-actions .wfr-primary { margin: 0; }
       .wfr-compact-actions { margin-top: 6px; }
       .wfr-body h3 { margin: 18px 0 6px; font-size: 15px; font-weight: 600; }
       .wfr-body h3:first-child { margin-top: 0; }
       .wfr-body > h3:not(:first-child) { margin-top: 26px; padding-top: 22px; border-top: 1px solid var(--wfr-border); }
       .wfr-home { padding-top: 20px; padding-bottom: 18px; }
-      .wfr-home-description { margin: 0; font-size: 13px; line-height: 1.7; }
+      .wfr-home-description { margin: 0; font-size: 13px; line-height: 1.55; }
       .wfr-home-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
       .wfr-home-module { display: flex; flex-direction: column; min-width: 0; padding: 16px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-l); background: var(--wfr-card-bg); transition: border-color 120ms ease; }
-      .wfr-home-module:hover { border-color: var(--wfr-control-border); }
-      .wfr-home .wfr-home-module-title { margin: 0 0 10px; font-size: 14px; font-weight: 600; letter-spacing: -.015em; }
-      .wfr-home-module .wfr-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 3px 0; padding: 0; border-top: 0; }
+      .wfr-home .wfr-home-module-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; line-height: 1.45; }
+      .wfr-home-module .wfr-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 2px 0; padding: 0; border-top: 0; }
       .wfr-home-module .wfr-row strong { flex: 0 0 auto; color: var(--wfr-muted); font-size: 13px; font-weight: 400; }
-      .wfr-home-module .wfr-value { min-width: 0; font: 13px/1.7 var(--wfr-mono); text-align: right; }
-      .wfr-home-module .wfr-home-description { margin-bottom: 10px; }
-      .wfr-home-hint { margin: 9px 0 0; font-size: 13px; line-height: 1.6; }
-      .wfr-home-module > .wfr-actions { margin-top: auto; padding-top: 12px; gap: 7px; }
+      .wfr-home-module .wfr-value { min-width: 0; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+      .wfr-home-module .wfr-home-time { color: var(--wfr-muted); font-size: 13px; font-weight: 400; }
+      .wfr-unread-link { min-width: 24px; min-height: 24px; border: 0; padding: 0 2px; background: transparent; color: var(--wfr-accent); font: inherit; text-align: right; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+      .wfr-update-changes { list-style: none; margin: 0 0 12px; padding: 0; }
+      .wfr-update-changes li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; padding: 8px 0; border-bottom: 1px solid var(--wfr-border); overflow-wrap: anywhere; }
+      .wfr-update-changes li > span { margin-inline-start: auto; }
+      .wfr-change-account { color: var(--wfr-panel-text); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+      .wfr-home-hint, .wfr-home-module > p.wfr-muted:not(.wfr-home-description) { margin: 7px 0 0; font-size: 13px; line-height: 1.5; }
+      .wfr-home-module > .wfr-actions { margin-top: auto; padding-top: 12px; gap: 4px; }
       .wfr-home-module .wfr-button { padding: 6px 10px; font-size: 13px; }
-      .wfr-home-shortcut { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; align-content: start; align-items: center; }
-      .wfr-home .wfr-home-shortcut .wfr-home-module-title { margin: 0; }
-      .wfr-home-shortcut > .wfr-home-description, .wfr-home-shortcut > .wfr-kv-group, .wfr-home-shortcut > .wfr-home-hint { grid-column: 1 / -1; margin: 0; }
-      .wfr-home-shortcut > .wfr-actions { grid-column: 2; grid-row: 1; margin: 0; padding: 0; }
-      .wfr-home-all-update { grid-column: 1 / -1; }
+      .wfr-home-module .wfr-home-text-button { padding-inline: 7px; border-color: transparent; background: transparent; }
+      .wfr-home-text-button:hover:enabled { border-color: transparent; background: var(--wfr-button-hover); color: var(--wfr-accent); }
+      .wfr-home-all-update { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px 16px; background: color-mix(in srgb, var(--wfr-accent) 5%, var(--wfr-card-bg)); }
+      .wfr-home .wfr-home-all-update > h3, .wfr-home .wfr-home-shortcut > h3 { margin: 0; }
+      .wfr-home-all-update > .wfr-actions { grid-column: 2; grid-row: 1 / span 2; justify-content: flex-end; margin: 0; padding: 0; gap: 6px; }
+      .wfr-home-all-update > .wfr-home-hint { grid-column: 1 / -1; }
+      .wfr-home-all-update .wfr-primary { padding: 7px 14px; font-weight: 600; }
+      .wfr-home-shortcut { position: relative; gap: 4px; }
+      .wfr-home-shortcut:hover, .wfr-home-shortcut:focus-within { border-color: var(--wfr-control-border); }
+      .wfr-home-shortcut-button { appearance: none; position: static; display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+      .wfr-home-shortcut-button::before { content: ""; position: absolute; inset: 0; border-radius: var(--wfr-radius-l); }
+      .wfr-home-shortcut-button::after { content: ""; width: 7px; height: 7px; margin-inline-end: 3px; border-top: 1.5px solid; border-right: 1.5px solid; color: var(--wfr-muted); transform: rotate(45deg); }
+      .wfr-home-shortcut-button:hover, .wfr-home-shortcut-button:focus-visible { color: var(--wfr-accent); }
+      .wfr-home .wfr-home-shortcut-button:focus-visible { outline: none; }
+      .wfr-home-shortcut-button:focus-visible::before { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
       .wfr-home-tools { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--wfr-border); }
       .wfr-home-tools .wfr-actions { margin-top: 0; }
-      .wfr-home .wfr-changelog-footer { display: flex; justify-content: flex-end; margin: 12px 0 0; }
+      .wfr-home-tools .wfr-button { background: transparent; border-color: var(--wfr-border); }
+      .wfr-home-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 12px; }
+      .wfr-project-link { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: var(--wfr-radius-s); color: var(--wfr-muted); }
+      .wfr-project-link:hover, .wfr-project-link:focus-visible { color: var(--wfr-panel-text); background: var(--wfr-button-hover); }
+      .wfr-project-link svg { display: block; width: 20px; height: 20px; fill: currentColor; }
       .wfr-browse-panel h3 { margin: 10px 0 4px; }
       .wfr-browse-panel h3:first-child { margin-top: 2px; }
       .wfr-profile-extras { box-sizing: border-box; position: relative; margin: 0 0 7px; padding: 2px 16px 7px; background: transparent; color: var(--wfr-muted); font: 13px/1.35 var(--wfr-sans); font-weight: 400; }
@@ -1084,8 +1251,7 @@
       .wfr-feed-note-card-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
       .wfr-feed-note-card.wfr-feed-note-card-docked { position: fixed; top: auto; left: 12px; bottom: 12px; }
       .wfr-changelog-list { margin: 7px 0; padding-left: 22px; }
-      .wfr-changelog-footer { margin: 18px 0 0; }
-      .wfr-changelog-link { padding: 3px 7px; border-color: transparent; background: transparent; color: var(--wfr-muted); font: 12px/1.5 var(--wfr-mono); }
+      .wfr-changelog-link { margin-inline-start: auto; padding: 3px 7px; border-color: transparent; background: transparent; color: var(--wfr-muted); font: 12px/1.5 var(--wfr-mono); }
       .wfr-release-history { padding: 8px 0; border-bottom: 1px solid var(--wfr-border); }
       .wfr-release-history:first-child { padding-top: 0; }
       .wfr-release-history summary, .wfr-usage-history summary { cursor: pointer; font-weight: 600; }
@@ -1109,6 +1275,7 @@
         .wfr-body { padding: 18px; }
         .wfr-home-grid { grid-template-columns: minmax(0, 1fr); }
         .wfr-home-module { padding: 16px; }
+        .wfr-home-all-update > .wfr-actions { max-width: 8em; }
       }
       .wfr-selection-bar-running .wfr-muted { max-height: 4.8em; overflow-y: auto; }
       @media (max-width: 360px), (max-height: 520px) {
@@ -1149,6 +1316,7 @@
     return;
   }
   pageCleanupPreferences = loadPageCleanupPreferences();
+  customSidebarTitles = readCustomSidebarTitles() || new Set();
   preferLatestFeed = loadPageCleanupPreference(PREFER_LATEST_FEED_KEY);
   usageEnabledPreference = loadPageCleanupPreference(USAGE_ENABLED_KEY);
   usageCornerPreference = loadPageCleanupPreference(USAGE_CORNER_KEY);

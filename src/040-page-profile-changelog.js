@@ -76,6 +76,7 @@
   function loadPageCleanupPreferences() {
     return {
       hideHotSearch: loadPageCleanupPreference(HIDE_HOT_SEARCH_KEY),
+      hideSuggestedPeople: loadPageCleanupPreference(HIDE_SUGGESTED_PEOPLE_KEY),
       hideRightSidebar: loadPageCleanupPreference(HIDE_RIGHT_SIDEBAR_KEY),
       hideTopRecommend: loadPageCleanupPreference(HIDE_TOP_RECOMMEND_KEY),
       hideTopVideo: loadPageCleanupPreference(HIDE_TOP_VIDEO_KEY),
@@ -119,6 +120,14 @@
     const selectors = [];
     const rules = [];
     if (preferences.hideHotSearch) selectors.push(".hotBand");
+    if (preferences.hideSuggestedPeople) {
+      // CardInterested combines a refresh control with whole-row profile links.
+      // Hot search shares the control, and other people lists share the rows.
+      rules.push(
+        '#__sidebar .wbpro-side:has(.wbpro-side-tit .woo-font--refresh)' +
+        ':has(.wbpro-side-card4 > a[href^="/u/"]) { display: none !important; }'
+      );
+    }
     if (preferences.hideRightSidebar) selectors.push("#__sidebar");
     if (preferences.hideTopRecommend) {
       selectors.push('.woo-tab-nav > a[href="/hot"]');
@@ -162,12 +171,11 @@
         pagePreferenceStyleNode = style;
       }
       pagePreferenceStyleNode.textContent = css;
-      return;
+    } else if (pagePreferenceStyleNode) {
+      pagePreferenceStyleNode.parentNode?.removeChild(pagePreferenceStyleNode);
+      pagePreferenceStyleNode = null;
     }
-    if (pagePreferenceStyleNode && pagePreferenceStyleNode.parentNode) {
-      pagePreferenceStyleNode.parentNode.removeChild(pagePreferenceStyleNode);
-    }
-    pagePreferenceStyleNode = null;
+    syncSidebarCards();
   }
 
   function resolveLatestFeedUrl() {

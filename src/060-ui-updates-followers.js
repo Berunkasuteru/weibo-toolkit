@@ -125,6 +125,7 @@
   // panel does not jump between them. A panel opened on its own (a notice, a
   // failure with nothing behind it) keeps the size of its content.
   function showPanel(title, withBack = false, fixedSize = Boolean(withBack)) {
+    stopSidebarPicker();
     // A locked panel, or one holding an unsaved note the user chose to keep, is
     // not replaced. The caller still gets a body to fill, but one that is never
     // attached, so no entry point needs its own check.
@@ -605,22 +606,25 @@
     );
   }
 
-  function appendRadarScanFailureDetails(body, result) {
-    body.append(createElement("p", failureText(result), "wfr-error"));
-    appendFailureCode(body, result);
-    if (result.failureKind === "CONCURRENT_MODIFICATION") return;
+  function appendRadarScanFailureDetails(body, result, details = body, reasonInSummary = false) {
+    if (!reasonInSummary) body.append(createElement("p", failureText(result), "wfr-error"));
+    appendFailureCode(details, result);
+    if (result.failureKind === "CONCURRENT_MODIFICATION") {
+      if (details !== body && details.childNodes.length > 1) body.append(details);
+      return;
+    }
     if (
       result.failureKind === "PAGINATION_FAILURE" &&
       result.reason === "HARD_REQUEST_CEILING_REACHED"
     ) {
-      addLine(body, "已请求", result.requestsMade);
-      addLine(body, "已读取", result.visibleRecordsCollected);
+      addLine(details, "已请求", result.requestsMade);
+      addLine(details, "已读取", result.visibleRecordsCollected);
       if (typeof result.reportedTotal === "number") {
-        addLine(body, "接口报告总数", result.reportedTotal);
+        addLine(details, "接口报告总数", result.reportedTotal);
       }
     }
     if (typeof result.failedPage === "number") {
-      addLine(body, "停止页", result.failedPage);
+      addLine(details, "停止页", result.failedPage);
     }
     if (
       typeof result.requestsMade === "number" &&
@@ -629,7 +633,7 @@
         result.reason === "HARD_REQUEST_CEILING_REACHED"
       )
     ) {
-      addLine(body, "已发请求", result.requestsMade);
+      addLine(details, "已发请求", result.requestsMade);
     }
     let stateMessage;
     let stateMessageClass = "wfr-muted";
@@ -657,6 +661,7 @@
         stateMessageClass
       )
     );
+    if (details !== body && details.childNodes.length > 1) body.append(details);
   }
 
   function showFailure(title, result, withBack = true) {
@@ -722,24 +727,34 @@
     return counts;
   }
 
-  function appendRadarSuccessDetails(body, result) {
+  function createScanDetails(moduleName) {
+    const details = createElement("details", null, "wfr-scan-details");
+    const summary = createElement("summary", "扫描详情");
+    summary.setAttribute("aria-label", moduleName + "扫描详情");
+    details.append(summary);
+    return details;
+  }
+
+  function appendRadarSuccessDetails(body, result, returnToResult) {
     const message = result.baselineCreated
       ? "首次关注快照已保存，从下次更新开始记录变化。"
       : `更新完成，发现 ${result.newEvents.length} 个新事件。`;
     body.append(createElement("p", message, "wfr-success"));
+    if (returnToResult) appendUpdateChangesButton(body, result, null, returnToResult);
+    const details = createScanDetails("关系雷达");
     addLine(body, "API 可见关注", result.snapshot.visibleCount);
-    addLine(body, "接口总数", result.snapshot.reportedTotal);
+    addLine(details, "接口总数", result.snapshot.reportedTotal);
     addLine(
-      body,
+      details,
       "未解析关系差值",
       result.snapshot.unresolvedRelationCount
     );
-    addLine(body, "请求数", result.requestsMade);
-    addLine(body, "新事件", result.newEvents.length);
+    addLine(details, "请求数", result.requestsMade);
 
     const counts = countEventTypes(result.newEvents);
     for (const type of Object.values(EVENT)) {
-      addLine(body, EVENT_LABELS[type], counts[type] || 0);
+      const count = counts[type] || 0;
+      addLine(count ? body : details, EVENT_LABELS[type], count);
     }
     if (result.reportedTotalChanged) {
       body.append(
@@ -750,6 +765,7 @@
         )
       );
     }
+    body.append(details);
   }
 
   function appendRadarCancelledDetails(body, result) {
@@ -762,13 +778,74 @@
       )
     );
     if (typeof result.requestsMade === "number") {
-      addLine(body, "已发请求", result.requestsMade);
+      const details = createScanDetails("关系雷达");
+      addLine(details, "已发请求", result.requestsMade);
+      body.append(details);
     }
   }
 
   function showUpdateSuccess(result) {
     const body = showPanel("关系雷达更新", true);
-    appendRadarSuccessDetails(body, result);
+    appendRadarSuccessDetails(body, result, () => showUpdateSuccess(result));
+  }
+
+  function appendUpdateChangesButton(container, radar, followers, returnToResult) {
+    const groups = [];
+    if (radar?.ok && radar.newEvents.length) {
+      groups.push({ title: "关系雷达", ownerUid: radar.ownerUid, events: radar.newEvents });
+    }
+    if (followers?.ok && followers.newEvents.length) {
+      groups.push({ title: "粉丝变化", ownerUid: followers.ownerUid, events: followers.newEvents });
+    }
+    if (!groups.length) return;
+    const count = groups.reduce((total, group) => total + group.events.length, 0);
+    const button = createElement("button", `查看本次变化（${count} 条）`, "wfr-button");
+    button.type = "button";
+    container.append(button);
+
+    function stillCurrentOwner() {
+      const current = determineCurrentUid();
+      if (current.ok && groups.every((group) => group.ownerUid === current.uid)) return true;
+      const body = showPanel("本次更新变化", true);
+      body.append(createElement("p", "请在执行这次更新的微博账号中查看明细。", "wfr-muted"));
+      return false;
+    }
+    button.addEventListener("click", () => {
+      if (!stillCurrentOwner()) return;
+      const body = showPanel("本次更新变化", () => {
+        if (stillCurrentOwner()) returnToResult();
+      });
+      for (const group of groups) {
+        const list = createElement("ul", null, "wfr-update-changes");
+        const more = createElement("button", null, "wfr-button");
+        more.type = "button";
+        let shown = 0;
+        function appendMore() {
+          const batch = group.events.slice(shown, shown + FRIEND_NOTES_PAGE_SIZE);
+          for (const event of batch) {
+            const uid = event.subjectUid || event.uid;
+            const name = event.displayName?.trim();
+            const link = createFriendNoteProfileLink(uid);
+            link.className = "wfr-change-account";
+            link.textContent = name || `UID ${uid}`;
+            const item = createElement("li");
+            const change = event.type === EVENT.SCREEN_NAME_CHANGED
+              ? `${EVENT_LABELS[event.type]} · ${describeEvent(event)}`
+              : EVENT_LABELS[event.type] || FOLLOWER_EVENT_LABELS[event.type];
+            item.append(link);
+            if (name) item.append(createElement("small", `UID ${uid}`, "wfr-muted"));
+            item.append(createElement("span", change));
+            list.append(item);
+          }
+          shown += batch.length;
+          more.hidden = shown === group.events.length;
+          more.textContent = `加载更多（还有 ${group.events.length - shown} 条）`;
+        }
+        more.addEventListener("click", () => { if (stillCurrentOwner()) appendMore(); });
+        body.append(createElement("h3", `${group.title}（${group.events.length} 条）`), list, more);
+        appendMore();
+      }
+    });
   }
 
   const PROGRESS_FIELDS = Object.freeze([
@@ -848,7 +925,8 @@
       appendRadarCancelledDetails(body, result);
       return;
     }
-    showFailure("关系雷达更新失败", result);
+    const body = showPanel("关系雷达更新失败", true);
+    appendRadarScanFailureDetails(body, result, createScanDetails("关系雷达"));
   }
 
   // Opens (or reopens) the progress panel of the manual scan that is running
@@ -888,6 +966,29 @@
     if (!unseenResultBelongsToCurrentAccount(unseen, ownerUid)) return null;
     unseenManualAllResult = null;
     return unseen.result;
+  }
+
+  // Replay needs the counts and this run's changes, not every account in the snapshot.
+  function manualScanSummary(result) {
+    if (!result?.ok) return result;
+    const { records, ...snapshot } = result.snapshot;
+    return { ...result, snapshot };
+  }
+
+  function rememberManualUpdate(ownerUid, result, render) {
+    const entry = {
+      result,
+      open() {
+        const current = determineCurrentUid();
+        if (ownerUid !== null && (!current.ok || current.uid !== ownerUid)) {
+          showToolkitHome();
+          return;
+        }
+        render(result);
+      },
+    };
+    if (ownerUid !== null) lastManualUpdateByOwner.set(ownerUid, entry);
+    return entry;
   }
 
   async function updateNow() {
@@ -943,6 +1044,8 @@
       radarCancelRequested = false;
       manualRadarRun = null;
     }
+    result = manualScanSummary(result);
+    const completed = rememberManualUpdate(run.ownerUid, result, showRadarUpdateResult);
     refreshUnreadBadge();
     // The user may have closed the progress panel and opened something else,
     // possibly with typed input in it. That panel is theirs: the outcome is
@@ -962,7 +1065,7 @@
       refreshOpenToolkitHome();
       return;
     }
-    showRadarUpdateResult(result);
+    completed.open();
   }
 
   function followerFailureText(result) {
@@ -1004,28 +1107,24 @@
     return labels[result.failureKind] || labels.UNKNOWN_FAILURE;
   }
 
-  function appendFollowerFailureDetails(body, result) {
+  function appendFollowerFailureDetails(body, result, details = body, reasonInSummary = false) {
     const cancelled = result.failureKind === "FOLLOWER_SCAN_CANCELLED";
-    body.append(
-      createElement(
-        "p",
-        followerFailureText(result),
-        cancelled ? "wfr-muted" : "wfr-error"
-      )
-    );
-    appendFailureCode(body, result);
+    if (!reasonInSummary || cancelled) {
+      body.append(createElement("p", followerFailureText(result), cancelled ? "wfr-muted" : "wfr-error"));
+    }
+    appendFailureCode(details, result);
     if (
       result.failureKind === "PAGINATION_FAILURE" &&
       result.reason === "FOLLOWER_SAFETY_CEILING_REACHED" &&
       typeof result.visibleRecordsCollected === "number"
     ) {
-      addLine(body, "已读取", result.visibleRecordsCollected);
+      addLine(details, "已读取", result.visibleRecordsCollected);
     }
     if (typeof result.failedPage === "number") {
-      addLine(body, "停止页", result.failedPage);
+      addLine(details, "停止页", result.failedPage);
     }
     if (typeof result.requestsMade === "number") {
-      addLine(body, "已发请求", result.requestsMade);
+      addLine(details, "已发请求", result.requestsMade);
     }
     if (
       !cancelled &&
@@ -1071,15 +1170,16 @@
         )
       );
     }
+    if (details !== body && details.childNodes.length > 1) body.append(details);
   }
 
-  function showFollowerFailure(result) {
+  function showFollowerFailure(result, details) {
     const cancelled = result.failureKind === "FOLLOWER_SCAN_CANCELLED";
     const body = showPanel(
       cancelled ? "粉丝快照已取消" : "粉丝快照更新失败",
       true
     );
-    appendFollowerFailureDetails(body, result);
+    appendFollowerFailureDetails(body, result, details);
   }
 
   function appendFollowerVisibilityNote(body, snapshot) {
@@ -1093,7 +1193,8 @@
     );
   }
 
-  function appendFollowerSuccessDetails(body, result) {
+  function appendFollowerSuccessDetails(body, result, returnToResult) {
+    const details = createScanDetails("粉丝快照");
     if (result.baselineCreated) {
       body.append(
         createElement(
@@ -1111,29 +1212,30 @@
         )
       );
     } else {
-      const counts = countEventTypes(result.newEvents);
-      body.append(createElement("p", "粉丝快照更新完成。", "wfr-success"));
-      addLine(
-        body,
-        "新增可见粉丝",
-        counts[FOLLOWER_EVENT.VISIBLE_FOLLOWER_ADDED] || 0
-      );
-      addLine(
-        body,
-        "从可见粉丝中消失",
-        counts[FOLLOWER_EVENT.VISIBLE_FOLLOWER_DISAPPEARED] || 0
-      );
+      body.append(createElement("p", `粉丝快照更新完成，发现 ${result.newEvents.length} 条变化。`, "wfr-success"));
     }
+    if (returnToResult) appendUpdateChangesButton(body, null, result, returnToResult);
     addLine(body, "API 可见粉丝", result.snapshot.uniqueRecordCount);
-    addLine(body, "读取记录", result.snapshot.rawRecordCount);
-    addLine(body, "跨页重复", result.snapshot.crossPageDuplicateCount);
-    addLine(body, "请求数", result.requestsMade);
+    if (!result.baselineCreated && !result.eventsSuppressed) {
+      const counts = countEventTypes(result.newEvents);
+      for (const [type, label] of [
+        [FOLLOWER_EVENT.VISIBLE_FOLLOWER_ADDED, "新增可见粉丝"],
+        [FOLLOWER_EVENT.VISIBLE_FOLLOWER_DISAPPEARED, "从可见粉丝中消失"],
+      ]) {
+        const count = counts[type] || 0;
+        addLine(count ? body : details, label, count);
+      }
+    }
+    addLine(details, "读取记录", result.snapshot.rawRecordCount);
+    addLine(details, "跨页重复", result.snapshot.crossPageDuplicateCount);
+    addLine(details, "请求数", result.requestsMade);
     appendFollowerVisibilityNote(body, result.snapshot);
+    body.append(details);
   }
 
   function showFollowerUpdateSuccess(result) {
     const body = showPanel("粉丝快照更新", true);
-    appendFollowerSuccessDetails(body, result);
+    appendFollowerSuccessDetails(body, result, () => showFollowerUpdateSuccess(result));
   }
 
   const FOLLOWER_PROGRESS_FIELDS = Object.freeze([
@@ -1172,7 +1274,7 @@
 
   function showFollowerUpdateResult(result) {
     if (result.ok) showFollowerUpdateSuccess(result);
-    else showFollowerFailure(result);
+    else showFollowerFailure(result, createScanDetails("粉丝快照"));
   }
 
   function attachFollowerProgress(run) {
@@ -1231,6 +1333,8 @@
       followerCancelRequested = false;
       manualFollowerRun = null;
     }
+    result = manualScanSummary(result);
+    const completed = rememberManualUpdate(run.ownerUid, result, showFollowerUpdateResult);
     if (panelRoot !== run.root) {
       // A cancellation the user asked for needs no later reminder.
       if (result.failureKind !== "FOLLOWER_SCAN_CANCELLED") {
@@ -1247,7 +1351,7 @@
       refreshOpenToolkitHome();
       return;
     }
-    showFollowerUpdateResult(result);
+    completed.open();
   }
 
   function showAllUpdateProgress(run) {
@@ -1343,17 +1447,20 @@
     } else if (radarOk) {
       title = "一键全部更新部分完成";
       summaryText =
-        "第 1 步关系雷达已完成并保存，但第 2 步粉丝快照更新失败。";
+        "第 1 步关系雷达已完成并保存，第 2 步粉丝快照更新失败。" + followerFailureText(combined.followerResult);
       summaryClass = "wfr-error";
     } else {
       title = "一键全部更新失败";
       summaryText =
-        "第 1 步关系雷达更新失败，已停止后续粉丝快照更新。";
+        "第 1 步关系雷达更新失败，已停止后续粉丝快照更新。" + failureText(combined.radarResult);
       summaryClass = "wfr-error";
     }
 
     const body = showPanel(title, true);
     body.append(createElement("p", summaryText, summaryClass));
+    appendUpdateChangesButton(body, combined.radarResult, combined.followerResult, () =>
+      showAllUpdateResult(combined)
+    );
 
     body.append(createElement("h3", "1. 关系雷达"));
     if (radarOk) {
@@ -1361,14 +1468,14 @@
     } else if (radarCancelled) {
       appendRadarCancelledDetails(body, combined.radarResult);
     } else {
-      appendRadarScanFailureDetails(body, combined.radarResult);
+      appendRadarScanFailureDetails(body, combined.radarResult, createScanDetails("关系雷达"), true);
     }
 
     body.append(createElement("h3", "2. 粉丝快照"));
     if (followerOk) {
       appendFollowerSuccessDetails(body, combined.followerResult);
     } else if (combined.followerResult !== null) {
-      appendFollowerFailureDetails(body, combined.followerResult);
+      appendFollowerFailureDetails(body, combined.followerResult, createScanDetails("粉丝快照"), true);
     } else {
       const skippedText =
         combined.followerSkippedReason === "CANCELLED"
@@ -1519,10 +1626,11 @@
           followerResult &&
           followerResult.ok
       ),
-      radarResult,
-      followerResult,
+      radarResult: manualScanSummary(radarResult),
+      followerResult: manualScanSummary(followerResult),
       followerSkippedReason,
     };
+    const completed = rememberManualUpdate(run.ownerUid, combined, showAllUpdateResult);
     const radarCancelled =
       radarResult && radarResult.failureKind === "RADAR_SCAN_CANCELLED";
     const followerCancelled =
@@ -1551,7 +1659,7 @@
       refreshOpenToolkitHome();
       return;
     }
-    showAllUpdateResult(combined);
+    completed.open();
   }
 
   // Local notification housekeeping only, run inside the follower state lock. The
@@ -1701,22 +1809,22 @@
     let shownLimit = view.shown;
     const notesLoaded = loadFriendNotesState(ownerUid);
     const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
-    const clearAllActions = createElement("div", null, "wfr-actions");
+    const listActions = createElement("div", null, "wfr-actions");
     const clearAllButton = createElement(
       "button",
-      "清空变化事件",
+      null,
       "wfr-button"
     );
     clearAllButton.type = "button";
-    const exportCsvButton = createElement("button", "导出 CSV", "wfr-button");
+    const exportCsvButton = createElement("button", null, "wfr-button");
     const exportMdButton = createElement(
       "button",
-      "导出 Markdown",
+      null,
       "wfr-button"
     );
     exportCsvButton.type = "button";
     exportMdButton.type = "button";
-    clearAllActions.append(clearAllButton, exportCsvButton, exportMdButton);
+    listActions.append(exportCsvButton, exportMdButton, clearAllButton);
     const clearAllPanel = createElement("div", null, "wfr-batch-panel");
     const search = createElement("input", null, "wfr-search");
     search.type = "search";
@@ -1749,11 +1857,11 @@
     moreButton.type = "button";
     moreActions.append(moreButton);
     body.append(
-      clearAllActions,
-      clearAllPanel,
       search,
       filterRow,
       summary,
+      listActions,
+      clearAllPanel,
       status,
       emptyNote,
       list,
@@ -1761,6 +1869,10 @@
     );
 
     const renderedCards = new Map();
+
+    function hasActiveFilter() {
+      return Boolean(search.value.trim()) || typeSelect.value !== "ALL";
+    }
 
     function currentDesiredEvents() {
       const allSorted = sortFollowerEventsNewestFirst(events);
@@ -1800,11 +1912,17 @@
       countValue.textContent = String(events.length);
       const noEvents = events.length === 0;
       const noMatches = matchingCount === 0;
+      const filtered = hasActiveFilter();
+      const exportScope = filtered ? `匹配的 ${matchingCount} 条` : `全部 ${events.length} 条`;
       search.hidden = noEvents;
       filterRow.hidden = noEvents;
       summary.hidden = noEvents;
       exportCsvButton.disabled = noMatches;
       exportMdButton.disabled = noMatches;
+      exportCsvButton.textContent = `导出${exportScope}（CSV）`;
+      exportMdButton.textContent = `导出${exportScope}（Markdown）`;
+      clearAllButton.textContent = `清空全部 ${events.length} 条本地记录`;
+      clearAllButton.hidden = clearAllButton.disabled = filtered || noEvents;
       summary.textContent = noEvents
         ? ""
         : matchingCount === events.length
@@ -1815,8 +1933,8 @@
         : "没有匹配的粉丝变化事件。";
       emptyNote.hidden = !noMatches;
       list.hidden = noMatches;
-      clearAllActions.hidden = noEvents;
-      if (noEvents) clearNode(clearAllPanel);
+      listActions.hidden = noEvents;
+      if (clearAllButton.hidden) clearNode(clearAllPanel);
     }
 
     // Local records only: clearing a notification never touches the Weibo
@@ -1968,6 +2086,7 @@
     });
 
     clearAllButton.addEventListener("click", () => {
+      if (hasActiveFilter() || !events.length) return;
       clearNode(clearAllPanel);
       const confirmation = createElement("div", null, "wfr-removal-confirm");
       confirmation.append(
@@ -1991,6 +2110,7 @@
       // confirmation is shown. Only these are cleared.
       const confirmedIds = events.map((event) => event.id);
       confirm.addEventListener("click", async () => {
+        if (hasActiveFilter() || !clearAllPanel.contains(confirmation)) return;
         cancel.disabled = true;
         confirm.disabled = true;
         const result = await clearFollowerEvents(ownerUid, confirmedIds);

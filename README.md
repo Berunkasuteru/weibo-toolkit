@@ -4,19 +4,19 @@ A local-first userscript toolkit for desktop web Weibo (`https://weibo.com/` and
 
 The in-page interface is in Chinese. All data stays in your browser's userscript storage—there is no project server, telemetry, or cloud sync.
 
-**[Install from Greasy Fork](https://greasyfork.org/scripts/591269-weibo-toolkit-friend-radar)** · [GitHub Releases](https://github.com/Berunkasuteru/weibo-toolkit/releases/latest) · [v0.13.0 Release Notes](docs/releases/v0.13.0.md) · [Report an Issue](https://github.com/Berunkasuteru/weibo-toolkit/issues)
+**[Install from Greasy Fork](https://greasyfork.org/scripts/591269-weibo-toolkit-friend-radar)** · [GitHub Releases](https://github.com/Berunkasuteru/weibo-toolkit/releases/latest) · [v0.14.0 Release Notes](docs/releases/v0.14.0.md) · [Report an Issue](https://github.com/Berunkasuteru/weibo-toolkit/issues)
 
 ## Overview
 
 | Feature | What it does | Data & network scope |
 |---|---|---|
-| **Unified Updates** | Runs Friend Radar and Follower Snapshot sequentially from Home with two-stage progress and per-stage cancellation | Reads Weibo API; stores locally |
+| **Unified Updates** | Runs Friend Radar and Follower Snapshot sequentially with per-stage cancellation. Review the changes from a single run or reopen the latest manual result from Home until the page is reloaded. | Scans read the Weibo API. Reviewing a result is local. |
 | **Friend Notes** | Saves private notes and tags bound to stable UIDs, with direct UID lookup, profile panels, feed bookmarks, and CSV/Markdown export | Local storage only; zero network requests |
 | **Friend Radar** | Snapshots API-visible followings, tracks diffs (adds, disappearances, follow-backs, renames), filters/marks events, and exports Relationship Overview (CSV/Markdown) | Reads Weibo API; stores locally |
 | **Follower Snapshot & Hygiene** | Snapshots API-visible followers, filters/exports follower events (CSV/Markdown), and filters followers locally by Friend Notes/tags, counts, mutual status, verification, and dates | Snapshot reads Weibo API; filtering is 100% local |
 | **Follower Removal** | Removes selected followers singly or in confirmed batches (up to 200, ~3s spacing; bulk fill skips mutuals and noted accounts) with a local log | **Modifies real Weibo relationships; cannot be undone** |
 | **PM Export** | Exports the active 1-on-1 chat at `api.weibo.com/chat*` to a participant-labeled Markdown file (`WEIBO_PM_AI_3`) | Reads Weibo API; writes local file |
-| **Browsing & Stepmeter** | Optional (default-off) feed/sidebar cleanup, promotion filtering, long-post expansion, profile visit counter, and local usage stats | Modifies page DOM; optional local stats |
+| **Browsing & Stepmeter** | Pick individual sidebar cards to hide or restore. Other options include feed cleanup, promotion filtering, long-post expansion, a profile visit counter, and local usage stats. All are off by default. | Page DOM and optional local stats |
 
 Aside from **Follower Removal**, every feature is either read-only or modifies only local browser storage.
 

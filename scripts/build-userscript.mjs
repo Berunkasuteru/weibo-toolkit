@@ -14,6 +14,7 @@ const sourceParts = Object.freeze([
   "src/020-core-friend-radar.js",
   "src/030-follower-snapshot.js",
   "src/040-page-profile-changelog.js",
+  "src/045-sidebar-cleanup.js",
   "src/050-stepmeter-route.js",
   "src/060-ui-updates-followers.js",
   "src/070-follower-hygiene-removal.js",

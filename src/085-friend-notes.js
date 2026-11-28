@@ -1338,7 +1338,9 @@
       const emptyActions = createElement("div", null, "wfr-actions");
       const uidLookupBox = mountUidLookupControl(emptyActions);
       const settingsButton = createFriendNoteButton("打开浏览体验设置");
-      settingsButton.addEventListener("click", showPageSettings);
+      settingsButton.addEventListener("click", () =>
+        showPageSettings("enhancement", () => showFriendNotesManager(view))
+      );
       emptyActions.append(settingsButton);
       body.append(emptyActions, uidLookupBox);
       return;

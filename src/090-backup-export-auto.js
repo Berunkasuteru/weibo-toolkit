@@ -183,7 +183,7 @@
       "",
       `- 账号 UID：${ownerUid}`,
       `- 导出时间：${exportedAt.toISOString()}`,
-      `- 已存事件数：${ordered.length}`,
+      `- 已导出事件数：${ordered.length}`,
       `- Weibo Toolkit 版本：${APP_VERSION}`,
       "",
       EXPORT_SCOPE_NOTES.map((note) => `> ${note}`).join("\n>\n"),

@@ -1702,11 +1702,10 @@
 
   // Read-only: builds a document from the already loaded state and hands it to the
   // browser download path. Friend Radar storage is never touched.
-  function exportEvents(ownerUid, state, format) {
+  function exportEvents(ownerUid, events, format, onBack) {
     const spec = EVENT_EXPORT_FORMATS[format];
     const exportedAt = new Date();
     const filename = eventExportFilename(ownerUid, exportedAt, spec.extension);
-    const backToEvents = () => renderEvents(ownerUid, state, null);
     deliverTableExport({
       panelTitle: "已请求浏览器下载事件",
       failureTitle: "导出事件",
@@ -1715,9 +1714,9 @@
       formatLabel: spec.label,
       filename,
       mimeType: spec.mimeType,
-      content: spec.build(ownerUid, state.events, exportedAt),
+      content: spec.build(ownerUid, events, exportedAt),
       countLabel: "已导出事件数",
-      count: state.events.length,
-      onBack: backToEvents,
+      count: events.length,
+      onBack,
     });
   }

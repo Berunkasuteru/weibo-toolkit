@@ -3,7 +3,7 @@
   const REQUEST_DELAY_MS = 750;
   const OBJECT_URL_REVOKE_DELAY_MS = 1000;
   const MAX_REQUESTS = 500;
-  const APP_VERSION = "0.13.0";
+  const APP_VERSION = "0.14.0";
   const SCHEMA_VERSION = 1;
   const STORAGE_PREFIX = "weiboToolkit.friendRadar.v1.";
   const FOLLOWER_SNAPSHOT_SCHEMA_VERSION = 1;
@@ -63,7 +63,9 @@
   // Friend Radar state and outside backup v1.
   const THEME_KEY = "weiboToolkit.theme.v1";
   const DEFAULT_THEME = "system";
+  const BROWSE_TAB_KEY = "weiboToolkit.ui.browseTab.v1";
   const HIDE_HOT_SEARCH_KEY = "weiboToolkit.page.hideHotSearch.v1";
+  const HIDE_SUGGESTED_PEOPLE_KEY = "weiboToolkit.page.hideSuggestedPeople.v1";
   const HIDE_RIGHT_SIDEBAR_KEY = "weiboToolkit.page.hideRightSidebar.v1";
   const HIDE_TOP_RECOMMEND_KEY = "weiboToolkit.page.hideTopRecommend.v1";
   const HIDE_TOP_VIDEO_KEY = "weiboToolkit.page.hideTopVideo.v1";
@@ -118,6 +120,19 @@
     "相册",
   ]);
   const CHANGELOG_BY_VERSION = Object.freeze({
+    "0.14.0": Object.freeze({
+      added: Object.freeze([
+        "可单独隐藏右栏「你可能感兴趣的人」，也可直接点选有标题的卡片来屏蔽，支持撤销和逐项恢复",
+        "手动更新后可只看本次变化，关闭面板后也可从首页回看当前账号在本页的上一次手动更新",
+        "首页未读数可直接打开未读关系事件，左下角新增 GitHub 与 Greasy Fork 项目入口",
+      ]),
+      improved: Object.freeze([
+        "更新结果优先显示变化和失败原因，请求数、跨页重复与零变化项收进「扫描详情」",
+        "关系事件的批量标记与导出跟随筛选，全部已读或没有匹配时可一键返回完整列表",
+        "粉丝变化导出显示匹配条数，只在未筛选时提供清空全部记录的确认",
+        "浏览体验记住上次打开的页签，保存失败和设置生效条件直接显示在对应开关旁",
+      ]),
+    }),
     "0.13.0": Object.freeze({
       added: Object.freeze([
         "首页新增“一键全部更新”，按顺序执行关系雷达与粉丝快照更新，支持两步进度、分步取消与合并结果页",
@@ -443,6 +458,7 @@
   let unseenManualRadarResult = null;
   let unseenManualFollowerResult = null;
   let unseenManualAllResult = null;
+  const lastManualUpdateByOwner = new Map();
   let followerRemovalInFlight = false;
 
   function anyRelationshipTaskBusy() {
@@ -1346,13 +1362,6 @@
         latestSnapshot: snapshot,
         events: [...previousState.events, ...newEvents],
       },
-    };
-  }
-
-  function markAllEventsRead(state) {
-    return {
-      ...state,
-      events: state.events.map((event) => ({ ...event, read: true })),
     };
   }
 

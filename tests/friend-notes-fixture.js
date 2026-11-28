@@ -312,6 +312,11 @@ function createFakeDocument() {
     createElement(tag) {
       return new FakeElement(tag, document);
     },
+    createElementNS(namespace, tag) {
+      const node = new FakeElement(tag, document);
+      node.namespaceURI = namespace;
+      return node;
+    },
     getElementById(id) {
       return findAll(document.body, (node) => node.id === id)[0] || null;
     },

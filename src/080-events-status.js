@@ -140,11 +140,11 @@
   }
 
   async function persistEventsReadByIds(ownerUid, eventIds) {
-    const currentUid = determineCurrentUid();
-    if (!currentUid.ok || currentUid.uid !== ownerUid) {
-      return { ok: false, failureKind: "UID_UNAVAILABLE" };
-    }
     return withFriendRadarStateLock(ownerUid, async () => {
+      const currentUid = determineCurrentUid();
+      if (!currentUid.ok || currentUid.uid !== ownerUid) {
+        return { ok: false, failureKind: "UID_UNAVAILABLE" };
+      }
       const fresh = loadState(ownerUid);
       if (!fresh.ok) return fresh;
       const nextState = markEventsReadByIds(fresh.state, eventIds);
@@ -192,72 +192,34 @@
     addLine(body, "事件总数", state.events.length);
     addLine(body, "未读", unread);
 
-    let search = null;
-    let typeSelect = null;
-    let unreadInput = null;
-    let shown = 0;
-    const captureSavedView = () => ({
-      query: String(search ? search.value || "" : view.query),
-      type: typeSelect ? typeSelect.value : view.type,
-      unreadOnly: unreadInput ? unreadInput.checked : view.unreadOnly,
-      shown: Math.max(FRIEND_NOTES_PAGE_SIZE, shown || view.shown),
-      scrollTop: Number(body.scrollTop) || 0,
-    });
-
-    if (unread > 0) {
-      const markButton = createElement("button", "全部标为已读", "wfr-button wfr-primary");
-      markButton.type = "button";
-      markButton.addEventListener("click", async () => {
-        markButton.disabled = true;
-        const currentUid = determineCurrentUid();
-        if (!currentUid.ok || currentUid.uid !== ownerUid) {
-          showFailure("标记失败", {
-            failureKind: "UID_UNAVAILABLE",
-          });
-          return;
-        }
-        const saved = await withFriendRadarStateLock(ownerUid, async () => {
-          const fresh = loadState(ownerUid);
-          if (!fresh.ok) return fresh;
-          const nextState = markAllEventsRead(fresh.state);
-          const written = persistState(ownerUid, nextState);
-          if (!written.ok) return written;
-          return { ok: true, state: nextState };
-        });
-        if (!saved.ok) {
-          showFailure("标记失败", saved);
-          return;
-        }
-        renderEvents(ownerUid, saved.state, "全部事件已标为已读。", captureSavedView());
-      });
-      body.append(markButton);
-    }
-
     if (state.events.length === 0) {
       body.append(createElement("p", "暂无事件。", "wfr-muted wfr-empty"));
       return;
     }
+    let matching = [];
+    let shown = 0;
+    const captureSavedView = () => ({
+      query: search.value,
+      type: typeSelect.value,
+      unreadOnly: unreadInput.checked,
+      shown: Math.max(FRIEND_NOTES_PAGE_SIZE, shown || view.shown),
+      scrollTop: Number(body.scrollTop) || 0,
+    });
 
-    const exportActions = createElement("div", null, "wfr-actions");
-    for (const [format, text] of [
-      ["csv", "导出 CSV"],
-      ["markdown", "导出 Markdown"],
-    ]) {
-      const button = createElement("button", text, "wfr-button");
-      button.type = "button";
-      button.addEventListener("click", () => exportEvents(ownerUid, state, format));
-      exportActions.append(button);
+    async function markReadAndRefresh(ids) {
+      const saved = await persistEventsReadByIds(ownerUid, ids);
+      if (!panelRoot?.contains(body)) {
+        if (saved.ok) refreshUnreadBadge();
+        return;
+      }
+      if (!saved.ok) {
+        showFailure("标记失败", saved, captureReturnToEvents());
+        return;
+      }
+      renderEvents(ownerUid, saved.state, "已标为已读。", captureSavedView());
     }
-    body.append(exportActions);
-    body.append(
-      createElement(
-        "p",
-        "恢复数据请使用 JSON 备份。",
-        "wfr-muted"
-      )
-    );
 
-    search = createElement("input", null, "wfr-search");
+    const search = createElement("input", null, "wfr-search");
     search.type = "search";
     search.placeholder = "搜索昵称、旧昵称、UID 或友人备注/标签";
     search.setAttribute("aria-label", "搜索昵称、旧昵称、UID 或友人备注/标签");
@@ -265,7 +227,7 @@
     body.append(search);
 
     const filterRow = createElement("div", null, "wfr-filter-row");
-    typeSelect = createElement("select", null, "wfr-select");
+    const typeSelect = createElement("select", null, "wfr-select");
     typeSelect.setAttribute("aria-label", "按事件类型筛选");
     for (const [value, label] of [
       ["ALL", "全部事件类型"],
@@ -277,7 +239,7 @@
     }
     typeSelect.value = view.type;
     const unreadLabel = createElement("label", null, "wfr-hygiene-check");
-    unreadInput = createElement("input");
+    const unreadInput = createElement("input");
     unreadInput.type = "checkbox";
     unreadInput.checked = view.unreadOnly;
     unreadLabel.append(unreadInput, createElement("span", "仅看未读"));
@@ -292,7 +254,26 @@
     const moreButton = createElement("button", "加载更多", "wfr-button");
     moreButton.type = "button";
     moreActions.append(moreButton);
-    body.append(summary, list, moreActions);
+    const actions = createElement("div", null, "wfr-actions");
+    const markButton = createElement("button", null, "wfr-button");
+    markButton.type = "button";
+    markButton.hidden = unread === 0;
+    markButton.addEventListener("click", () => {
+      const ids = new Set(matching.filter((event) => !event.read).map((event) => event.id));
+      markButton.disabled = true;
+      return markReadAndRefresh(ids);
+    });
+    actions.append(markButton);
+    const exportButtons = [["csv", "CSV"], ["markdown", "Markdown"]].map(([format, label]) => {
+      const button = createElement("button", null, "wfr-button");
+      button.type = "button";
+      button.addEventListener("click", () =>
+        exportEvents(ownerUid, matching, format, captureReturnToEvents())
+      );
+      actions.append(button);
+      return { button, label };
+    });
+    body.append(summary, actions, createElement("p", "恢复数据请使用 JSON 备份。", "wfr-muted"), list, moreActions);
 
     const newestFirst = sortEventsNewestFirst(state.events);
     const totalAccounts = new Set(newestFirst.map((event) => event.subjectUid)).size;
@@ -303,8 +284,11 @@
     const captureReturnToEvents = () => {
       const savedView = captureSavedView();
       return () => {
+        const current = determineCurrentUid();
+        if (!current.ok || current.uid !== ownerUid) return showToolkitHome();
         const fresh = loadState(ownerUid);
-        renderEvents(ownerUid, fresh.ok ? fresh.state : state, null, savedView);
+        if (!fresh.ok) return showFailure("读取关系事件失败", fresh, true);
+        renderEvents(ownerUid, fresh.state, null, savedView);
       };
     };
 
@@ -320,15 +304,7 @@
             group,
             notedUids,
             captureReturnToEvents,
-            async (cardEventIds) => {
-              const savedView = captureSavedView();
-              const saved = await persistEventsReadByIds(ownerUid, cardEventIds);
-              if (!saved.ok) {
-                showFailure("标记失败", saved);
-                return;
-              }
-              renderEvents(ownerUid, saved.state, null, savedView);
-            }
+            markReadAndRefresh
           )
         );
       }
@@ -341,7 +317,7 @@
     function renderList(initialLimit = FRIEND_NOTES_PAGE_SIZE) {
       clearNode(list);
       shown = 0;
-      const matching = filterEvents(
+      matching = filterEvents(
         newestFirst,
         search.value || "",
         notedUids,
@@ -359,12 +335,34 @@
         else groups.set(event.subjectUid, [event]);
       }
       groupList = [...groups.values()];
+      const unreadMatching = countUnreadEvents(matching);
+      markButton.disabled = unreadMatching === 0;
+      markButton.textContent = (search.value || typeSelect.value !== "ALL" || unreadInput.checked)
+        ? `将匹配的 ${unreadMatching} 条标为已读`
+        : `全部 ${unreadMatching} 条标为已读`;
+      for (const { button, label } of exportButtons) {
+        button.textContent = `导出当前 ${matching.length} 条（${label}）`;
+        button.disabled = matching.length === 0;
+      }
       summary.textContent =
         matching.length === newestFirst.length
           ? `共 ${totalAccounts} 个账号（${newestFirst.length} 条事件）`
           : `共 ${totalAccounts} 个账号（${newestFirst.length} 条事件），匹配 ${groupList.length} 个账号（${matching.length} 条事件）`;
       if (groupList.length === 0) {
-        list.append(createElement("p", "没有匹配的事件。", "wfr-muted wfr-empty"));
+        const allRead = unreadInput.checked && unread === 0 &&
+          !search.value.trim() && typeSelect.value === "ALL";
+        const empty = createElement("div", null, "wfr-muted wfr-empty");
+        const reset = createElement("button", allRead ? "查看全部事件" : "重置筛选", "wfr-button");
+        reset.type = "button";
+        reset.addEventListener("click", () => {
+          search.value = "";
+          typeSelect.value = "ALL";
+          unreadInput.checked = false;
+          renderList();
+          search.focus();
+        });
+        empty.append(createElement("p", allRead ? "全部已读。" : "没有匹配的事件。"), reset);
+        list.append(empty);
       }
       renderMore(initialLimit);
     }
@@ -391,20 +389,17 @@
         ? captureReturn
         : () => () => renderEvents(ownerUid, state, null);
     const event = group[0];
-    const read = group.every((entry) => entry.read);
+    const unreadIds = new Set(group.filter((entry) => !entry.read).map((entry) => entry.id));
+    const accountName = event.displayName.trim() || `UID ${event.subjectUid}`;
+    const readStatus = unreadIds.size ? `${unreadIds.size} 条未读` : "已读";
     const item = createElement(
       "article",
       null,
-      read ? "wfr-event" : "wfr-event wfr-event-unread"
+      unreadIds.size ? "wfr-event wfr-event-unread" : "wfr-event"
     );
-    item.append(
-      createElement(
-        "h3",
-        `${read ? "已读" : "未读"} · ${EVENT_LABELS[event.type] || event.type}`
-      )
-    );
+    item.append(createElement("h3", `${accountName} · ${readStatus}`));
+    addLine(item, "最新事件", EVENT_LABELS[event.type] || event.type);
     addLine(item, "时间", formatTime(event.detectedAt));
-    addLine(item, "名称", event.displayName);
     addLine(item, "UID", event.subjectUid);
     if (event.type === EVENT.SCREEN_NAME_CHANGED) {
       addLine(item, "变化", describeEvent(event));
@@ -419,12 +414,9 @@
       showEventDetail(ownerUid, state, event, captureReturnToEvents())
     );
     actions.append(detailButton);
-    if (!read && typeof onMarkRead === "function") {
+    if (unreadIds.size && typeof onMarkRead === "function") {
       const readButton = createElement("button", "标为已读", "wfr-button");
       readButton.type = "button";
-      const unreadIds = new Set(
-        group.filter((entry) => !entry.read).map((entry) => entry.id)
-      );
       readButton.addEventListener("click", async () => {
         readButton.disabled = true;
         await onMarkRead(unreadIds);
@@ -600,7 +592,7 @@
     body.append(list);
   }
 
-  function viewEvents() {
+  function viewEvents(unreadOnly = false) {
     const uidResult = determineCurrentUid();
     if (!uidResult.ok) {
       showFailure("关系事件", uidResult);
@@ -611,7 +603,7 @@
       showFailure("关系事件", loaded);
       return;
     }
-    renderEvents(uidResult.uid, loaded.state, null);
+    renderEvents(uidResult.uid, loaded.state, null, { unreadOnly: unreadOnly === true });
   }
 
   function viewStatus() {

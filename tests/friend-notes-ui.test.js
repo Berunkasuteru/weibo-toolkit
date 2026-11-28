@@ -354,6 +354,58 @@ async function observedFactsAreNotDuplicated() {
   assert(browser.writes.length === 0, "rendering observed facts writes nothing");
 }
 
+async function sidebarPreferencesSurviveConcurrentEdits() {
+  const browser = createSharedBrowser();
+  const key = "weiboToolkit.page.hiddenSidebarTitles.v1";
+  const panel = createFakeDocument();
+  const products = [createFakeDocument(), panel].map((dom) => {
+    const { product } = openTab(browser, [...NAMES, "setSidebarTitleHidden", "showPageSettings"], {
+      context: { document: dom.document, MutationObserver: dom.MutationObserver },
+    });
+    product.setPagePreferences(product.loadPageCleanupPreferences());
+    return product;
+  });
+  const [first, second] = products;
+  const results = await Promise.all([
+    first.setSidebarTitleHidden("本地热议", true),
+    second.setSidebarTitleHidden("创作者中心", true),
+  ]);
+  assert(results.every(Boolean) && JSON.parse(browser.storage.get(key)).length === 2,
+    "two tabs hiding different cards retain both rules");
+  await first.setSidebarTitleHidden("本地热议", false);
+  assert(JSON.parse(browser.storage.get(key)).join() === "创作者中心", "stale tab removes only its selected title");
+  second.showPageSettings("cleanup", true, "创作者中心");
+  browser.writeBehavior = (writtenKey) => writtenKey === key ? "drop" : undefined;
+  await findButton(panel.document.body, "撤销").click();
+  assert(panel.document.body.textContent.includes("未能恢复「创作者中心」") &&
+    JSON.parse(browser.storage.get(key)).length === 1, "failed undo keeps the rule and offers a retry");
+  browser.writeBehavior = null;
+  await findButton(panel.document.body, "撤销").click();
+  assert(JSON.parse(browser.storage.get(key)).length === 0 && panel.document.body.textContent.includes("已恢复「创作者中心」"),
+    "retrying undo removes the rule after storage recovers");
+
+  const control = (label) => findAll(panel.document.body, (node) => node.getAttribute("aria-label") === label)[0];
+  const whole = control("隐藏整个右侧栏");
+  const people = control("隐藏「你可能感兴趣的人」");
+  const [feedback, hint] = people.getAttribute("aria-describedby").split(" ")
+    .map((id) => panel.document.getElementById(id));
+  whole.checked = true;
+  await whole.dispatch("change");
+  assert(hint.textContent.includes("恢复右侧栏后会显示"), "the child switch explains its effective state when the rail is hidden");
+  browser.writeBehavior = (writtenKey) => writtenKey.includes("hideSuggestedPeople") ? "drop" : undefined;
+  people.checked = true;
+  await people.dispatch("change");
+  assert(!people.checked && people.parentNode.nextSibling === feedback && feedback.textContent.includes("未能保存") &&
+    feedback.classList.contains("wfr-error"), "a failed save rolls back the switch and explains the error beside it");
+  browser.writeBehavior = null;
+  people.checked = true;
+  await people.dispatch("change");
+  assert(hint.textContent.includes("仍会隐藏") && !feedback.textContent, "retry replaces the error with the current deferred state");
+  whole.checked = false;
+  await whole.dispatch("change");
+  assert(!hint.textContent.includes("恢复右侧栏后"), "showing the whole rail clears the stale deferred hint");
+}
+
 async function manager() {
   const browser = createSharedBrowser();
   const dom = createFakeDocument();
@@ -958,11 +1010,18 @@ async function listViewsShowNotesFilterReadAndExport() {
   summaries = findAll(dom.document.body, (node) => node.classList.contains("wfr-card-note-summary"));
   assert(summaries.length === 2, "renderFollowerEvents cards show inline Friend Note summary");
   const followerTypeSelect = findAll(dom.document.body, (node) => node.tagName === "SELECT")[0];
+  const clearAll = findButton(dom.document.body, "清空全部 2 条本地记录");
+  await clearAll.click();
+  const pendingClear = findButton(dom.document.body, "确认清空");
   followerTypeSelect.value = "VISIBLE_FOLLOWER_ADDED";
   followerTypeSelect.dispatch("change");
   const followerCards = findAll(dom.document.body, (node) => node.tagName === "ARTICLE");
   assert(followerCards.length === 1 && followerCards[0].textContent.includes("阿岚Lan"), "follower event type filter narrows cards");
-  await findButton(dom.document.body, "导出 CSV").click();
+  assert(clearAll.hidden && clearAll.disabled && !dom.document.body.contains(pendingClear),
+    "filtering removes an open full-history confirmation as well as its trigger");
+  await pendingClear.click();
+  assert(JSON.parse(browser.storage.get(followerKey(OWNER))).events.length === 2, "a stale confirmation cannot clear filtered history");
+  await findButton(dom.document.body, "导出匹配的 1 条（CSV）").click();
   assert(
     downloads.length === 1 &&
       downloads[0].download.includes("follower-events") &&
@@ -1024,9 +1083,77 @@ async function listViewsShowNotesFilterReadAndExport() {
     dom.document.body.textContent.includes("999999 · 友人档案"),
     "manager opens a brand-new UID note editor directly"
   );
+
+  // A read rename and an older unread event belong to the same account.
+  const latestRename = {
+    ...radarState.events[1], id: "ev-latest", subjectUid: LAN, displayName: "阿岚Lan",
+    detectedAt: "2026-09-04T08:00:00.000Z", read: true,
+    previous: { screenName: "旧阿岚" }, current: { screenName: "阿岚Lan" },
+  };
+  const mixed = { ...radarState, events: [...radarState.events, latestRename] };
+  browser.storage.set(radarKey(OWNER), JSON.stringify(mixed));
+  tab.product.showToolkitHome();
+  const unreadLink = findButton(dom.document.body, "2");
+  assert(unreadLink.getAttribute("aria-label") === "查看 2 条未读关系事件", "home labels its unread shortcut");
+  await unreadLink.click();
+  assert(findAll(dom.document.body, (n) => n.type === "checkbox")[0].checked &&
+    !dom.document.body.textContent.includes("旧阿岚"), "home unread count opens just unread events");
+  await findButton(dom.document.body, "← 返回").click();
+  await findButton(dom.document.body, "查看事件").click();
+  const account = findAll(dom.document.body, (n) => n.tagName === "ARTICLE")[0];
+  assert(findAll(account, (node) => node.tagName === "H3")[0].textContent === "阿岚Lan · 1 条未读" &&
+    account.textContent.includes("最新事件昵称已更改"), "group unread count is separate from the latest event type");
+
+  const search = dom.document.querySelector(".wfr-search");
+  search.value = "接商单";
+  await search.dispatch("input");
+  const type = dom.document.querySelector("select");
+  type.value = "FOLLOW_ME_LOST";
+  await type.dispatch("change");
+  const unread = findAll(dom.document.body, (n) => n.type === "checkbox")[0];
+  unread.checked = true;
+  await unread.dispatch("change");
+  dom.document.querySelector(".wfr-body").scrollTop = 97;
+  for (const format of ["CSV", "Markdown"]) {
+    await findButton(dom.document.body, `导出当前 1 条（${format}）`).click();
+    const file = downloads.at(-1);
+    assert(file.download.endsWith(format === "CSV" ? ".csv" : ".md") &&
+      file.content.includes("阿岚Lan") && !file.content.includes("路人乙") && !file.content.includes("旧阿岚"),
+      `${format} exports exactly the matching event, excluding other events from the same account`);
+    await findButton(dom.document.body, "← 返回").click();
+    assert(dom.document.querySelector(".wfr-search").value === "接商单" &&
+      dom.document.querySelector("select").value === "FOLLOW_ME_LOST" &&
+      findAll(dom.document.body, (n) => n.type === "checkbox")[0].checked &&
+      dom.document.querySelector(".wfr-body").scrollTop === 97, "return from export restores all filters and position");
+  }
+
+  browser.beforeGrant = () => {
+    browser.beforeGrant = null;
+    const fresh = JSON.parse(browser.storage.get(radarKey(OWNER)));
+    fresh.events.push({ ...radarState.events[0], id: "ev-concurrent", detectedAt: "2026-09-05T08:00:00.000Z" });
+    browser.storage.set(radarKey(OWNER), JSON.stringify(fresh));
+  };
+  await findButton(dom.document.body, "将匹配的 1 条标为已读").click();
+  const remaining = JSON.parse(browser.storage.get(radarKey(OWNER))).events.filter((event) => !event.read);
+  assert(remaining.map((event) => event.id).join(",") === "ev-name,ev-concurrent",
+    "filtered mark-read preserves unrelated unread events and matching events added by another tab");
+
+  tab.product.renderEvents(OWNER, JSON.parse(browser.storage.get(radarKey(OWNER))), null, { unreadOnly: true });
+  await findButton(dom.document.body, "将匹配的 2 条标为已读").click();
+  assert(dom.document.querySelector(".wfr-empty").textContent.includes("全部已读"), "marking the last unread event explains why the list is empty");
+  await findButton(dom.document.body, "查看全部事件").click();
+  assert(dom.document.body.querySelectorAll("article").length === 2 &&
+    !findAll(dom.document.body, (n) => n.type === "checkbox")[0].checked, "view-all returns to the unfiltered account list");
+  const noMatch = dom.document.querySelector(".wfr-search");
+  noMatch.value = "没有这样的账号";
+  await noMatch.dispatch("input");
+  assert(dom.document.querySelector(".wfr-empty").textContent.includes("没有匹配的事件"), "an unmatched search has a distinct message");
+  await findButton(dom.document.body, "重置筛选").click();
+  assert(!noMatch.value && dom.document.body.querySelectorAll("article").length === 2, "resetting the filters shows all events");
 }
 
 (async () => {
+  await sidebarPreferencesSurviveConcurrentEdits();
   await lockedPanelIsNotReplaced();
   await unsavedNoteGuardAndCallerReturn();
   await listsRestorePositionAfterChildViews();

@@ -14,6 +14,8 @@ const product = loadProductFunctions(
     "APP_VERSION",
     "CHANGELOG_BY_VERSION",
     "bundledReleaseVersionsThrough",
+    "loadPageCleanupPreferences",
+    "buildPageCleanupCss",
     "normalizeStableUid",
     "diffSnapshots",
     "diffFollowerSnapshots",
@@ -42,6 +44,26 @@ const product = loadProductFunctions(
     },
   }
 );
+
+// Existing whole-sidebar preferences and the new individual card opt-in are independent.
+const sidebarKey = "weiboToolkit.page.hideRightSidebar.v1";
+const suggestedPeopleKey = "weiboToolkit.page.hideSuggestedPeople.v1";
+gmStore.set(sidebarKey, true);
+assert(
+  product.loadPageCleanupPreferences().hideSuggestedPeople === false,
+  "an existing whole-sidebar preference must not opt in to hiding suggested people"
+);
+gmStore.delete(sidebarKey);
+gmStore.set(suggestedPeopleKey, true);
+const sidebarPreferences = product.loadPageCleanupPreferences();
+const peopleCss = product.buildPageCleanupCss(sidebarPreferences);
+assert(
+  sidebarPreferences.hideSuggestedPeople && !sidebarPreferences.hideRightSidebar &&
+    !sidebarPreferences.hideHotSearch && peopleCss.includes("display: none") &&
+    !/(?:^|,)\s*(?:#__sidebar|\.hotBand)\s*[,{]/m.test(peopleCss),
+  "the people-only preference must hide a card without hiding the sidebar or hot search"
+);
+gmStore.delete(suggestedPeopleKey);
 
 assert(product.normalizeStableUid(123) === "123", "safe numeric UID rejected");
 assert(product.normalizeStableUid(" 123 ") === "123", "canonical string UID rejected");

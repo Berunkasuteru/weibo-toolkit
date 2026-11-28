@@ -242,7 +242,7 @@ async function totalNumberDriftAndCeiling() {
 }
 
 async function manualAllUpdateTests() {
-  const mkFollowerPage = (users, prevCursor, nextCursor, nextPage) => ({
+  const mkFollowerPage = (users, prevCursor, nextCursor, nextPage, flags = {}) => ({
     ok: true,
     status: 200,
     url: "https://weibo.com/ajax/friendships/friends?relate=fans",
@@ -254,8 +254,118 @@ async function manualAllUpdateTests() {
         previous_cursor: prevCursor,
         next_cursor: nextCursor,
         next_page: nextPage,
+        ...flags,
       }),
   });
+
+  // Exercise the result buttons with actual committed changes across consecutive scans.
+  {
+    const browser = createSharedBrowser();
+    const { document, MutationObserver } = createFakeDocument();
+    let name = "最早昵称";
+    let fan = 3001;
+    let flags = { has_filtered_fans: false, use_sink_stragety: false };
+    let failFollowers = false;
+    let requests = 0;
+    const tab = openTab(browser, ["updateNow", "updateFollowersNow", "updateAllNow", "closePanel", "showToolkitHome"], {
+      ownerUid: OWNER,
+      context: {
+        document, MutationObserver, AbortController,
+        setTimeout: (cb, ms) => setTimeout(cb, ms === 500 || ms === 750 ? 0 : ms),
+        fetch: async (url) => {
+          requests += 1;
+          if (!String(url).includes("relate=fans")) return pageResponse(name);
+          if (failFollowers) throw new Error("followers unavailable");
+          const page = Number(new URL(url, "https://weibo.com").searchParams.get("page") || 1);
+          const user = { id: fan, idstr: String(fan) };
+          if (fan !== 3003) user.screen_name = `粉丝${fan}`;
+          return page === 1
+            ? mkFollowerPage([user], 0, 1, 2, flags)
+            : mkFollowerPage([], 1, 0, 0, flags);
+        },
+      },
+    });
+    const replay = async (title) => {
+      const before = { requests, writes: browser.writes.length };
+      tab.product.closePanel();
+      tab.product.showToolkitHome();
+      await findButton(document.body, "回看上次手动更新").click();
+      assert(document.getElementById("wfr-panel-title").textContent === title &&
+        requests === before.requests && browser.writes.length === before.writes,
+        "replaying the latest outcome after closing Home uses only this tab's saved result");
+    };
+    const changes = async (count) => {
+      const before = { requests, writes: browser.writes.length };
+      const panel = document.body.querySelector(".wfr-body");
+      const open = findButton(panel, `查看本次变化（${count} 条）`);
+      assert(panel.children[0].tagName === "P" && panel.children[1] === open,
+        "the batch action immediately follows the outcome summary");
+      const details = panel.querySelectorAll("details");
+      assert(details.length > 0 && details.every((node) => !node.open) &&
+        details.some((node) => node.textContent.includes("请求数")), "scan statistics start collapsed");
+      await open.click();
+      assert(document.getElementById("wfr-panel-title").textContent === "本次更新变化" &&
+        document.body.querySelectorAll("li").length === count, "the batch view shows the expected number of rows");
+      assert(document.body.querySelectorAll("li").every((row) => row.querySelector("a")?.textContent.trim()),
+        "every account has an accessible profile link even when the API omits its nickname");
+      const text = document.body.textContent;
+      await findButton(document.body, "← 返回").click();
+      assert(requests === before.requests && browser.writes.length === before.writes,
+        "reading a batch and returning to its result makes no requests or writes");
+      return text;
+    };
+    await tab.product.updateAllNow();
+    assert(!document.body.textContent.includes("查看本次变化"), "establishing baselines has no changes to open");
+    name = "上次昵称";
+    await tab.product.updateNow();
+    await replay("关系雷达更新");
+    assert((await changes(1)).includes("最早昵称 → 上次昵称"), "single radar update shows its rename");
+    fan = 3002;
+    await tab.product.updateFollowersNow();
+    await replay("粉丝快照更新");
+    const followerChanges = await changes(2);
+    assert(followerChanges.includes("粉丝3001") && followerChanges.includes("粉丝3002") &&
+      followerChanges.includes("从API可见粉丝中消失"), "single follower update shows its visible additions and losses");
+    name = "本次昵称";
+    fan = 3003;
+    await tab.product.updateAllNow();
+    await replay("一键全部更新完成");
+    const batch = await changes(3);
+    assert(batch.includes("关系雷达（1 条）") && batch.includes("粉丝变化（2 条）") &&
+      batch.includes("上次昵称 → 本次昵称") && batch.includes("UID 3003") &&
+      !batch.includes("最早昵称") && !batch.includes("粉丝3001"),
+      "combined update groups just the events from its own two stages");
+    flags = {};
+    fan = 3004;
+    await tab.product.updateFollowersNow();
+    assert(document.body.textContent.includes("本次未生成变化事件") && !document.body.textContent.includes("查看本次变化"),
+      "an unknown filtering state cannot expose changes that were suppressed");
+    name = "部分完成昵称";
+    failFollowers = true;
+    await tab.product.updateAllNow();
+    await replay("一键全部更新部分完成");
+    assert(document.body.querySelector(".wfr-body").children[0].textContent.includes("网络请求失败"),
+      "partial outcome puts the failed stage's actual reason in the first paragraph");
+    const partial = await changes(1);
+    assert(partial.includes("本次昵称 → 部分完成昵称") && !partial.includes("粉丝变化") &&
+      document.body.textContent.includes("一键全部更新部分完成"), "partial update only includes the saved stage");
+    tab.ownerUid = "9999";
+    await findButton(document.body, "查看本次变化（1 条）").click();
+    assert(!document.body.textContent.includes("部分完成昵称") && document.body.textContent.includes("执行这次更新的微博账号"),
+      "saved result details cannot be opened under another account");
+    tab.ownerUid = OWNER;
+    tab.product.showToolkitHome();
+    const staleReplay = findButton(document.body, "回看上次手动更新");
+    tab.ownerUid = "9999";
+    await staleReplay.click();
+    assert(!document.body.textContent.includes("回看上次手动更新") && !document.body.textContent.includes("部分完成昵称"),
+      "a stale Home action opens the new account's Home without revealing the prior result");
+    await tab.product.updateNow();
+    await replay("关系雷达更新");
+    tab.ownerUid = OWNER;
+    await replay("一键全部更新部分完成");
+    assert((await changes(1)).includes("部分完成昵称"), "a second account's update preserves the first account's batch");
+  }
 
   // 1) Sequential happy path from Home + reopening progress during Stage 1/2.
   {
@@ -551,6 +661,10 @@ async function manualAllUpdateTests() {
         tab.product.takeUnseenAllResult(OWNER) === null,
       "clicking 查看结果 opens combined summary and consumes unseen result"
     );
+    await findButton(document.body, "← 返回").click();
+    await findButton(document.body, "回看上次手动更新").click();
+    assert(document.body.textContent.includes("一键全部更新完成"),
+      "a background result stays available after its unread notification was consumed");
   }
 }
 
