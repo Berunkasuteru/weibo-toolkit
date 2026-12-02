@@ -399,8 +399,9 @@
       selected?.querySelector(".hidden")?.textContent || ""
     );
     const participantName = selected?.querySelector(".username")?.textContent?.trim() || "";
-    const ordinaryAvatar = selected?.querySelector(".avatar.radius-c");
     const messageSurface = document.querySelector(".right-container .message");
+    // Weibo renders this header control only in ordinary one-on-one chats.
+    const addUser = messageSurface?.querySelector("header.header .set .add-user");
     const composer = document.querySelector(".right-container textarea");
     if (
       !selected ||
@@ -408,8 +409,8 @@
       !participantUid ||
       ownerUid === participantUid ||
       !participantName ||
-      !ordinaryAvatar ||
       !messageSurface ||
+      !addUser ||
       !composer
     ) {
       return { ok: false, reason: "UNSUPPORTED_CONVERSATION" };

@@ -8,7 +8,7 @@ const { assert, createFakeDocument } = require("./friend-notes-fixture");
 const source = fs.readFileSync(path.resolve(__dirname, "..", "weibo-toolkit.user.js"), "utf8");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-function openPrivateMessagePage(participantNameText = "测试会话") {
+function openPrivateMessagePage(participantNameText = "测试会话", { group = false } = {}) {
   const { document, MutationObserver } = createFakeDocument();
   const createElement = document.createElement.bind(document);
   document.createElement = (tag) => {
@@ -17,6 +17,12 @@ function openPrivateMessagePage(participantNameText = "测试会话") {
     return node;
   };
   const surface = document.createElement("div");
+  const addUser = document.createElement("i");
+  addUser.className = "add-user";
+  if (!group) surface.append(addUser);
+  const querySurface = surface.querySelector.bind(surface);
+  surface.querySelector = (selector) => selector === "header.header .set .add-user"
+    ? querySurface(".add-user") : querySurface(selector);
   const owner = document.createElement("span");
   owner.textContent = "1001";
   const participant = document.createElement("span");
@@ -24,9 +30,8 @@ function openPrivateMessagePage(participantNameText = "测试会话") {
   const name = document.createElement("span");
   name.textContent = participantNameText;
   const session = document.createElement("div");
-  const avatar = document.createElement("img");
   session.querySelector = (selector) => ({
-    ".hidden": participant, ".username": name, ".avatar.radius-c": avatar,
+    ".hidden": participant, ".username": name,
   })[selector] || null;
   const composer = document.createElement("textarea");
   document.body.append(surface, session, composer);
@@ -98,6 +103,14 @@ function openPrivateMessagePage(participantNameText = "测试会话") {
 }
 
 (async () => {
+  const direct = openPrivateMessagePage();
+  assert(!direct.root.querySelector("button").disabled,
+    "an ordinary chat with the current header control and no legacy avatar class can export");
+  const group = openPrivateMessagePage("测试群聊", { group: true });
+  assert(group.root.querySelector("button").disabled &&
+    group.root.querySelector("span").textContent === "仅支持当前普通单聊",
+    "a group chat with a numeric ID and composer cannot export");
+
   for (const outcome of ["success", "failure", "cancel"]) {
     const view = openPrivateMessagePage();
     const button = view.root.querySelector("button");
