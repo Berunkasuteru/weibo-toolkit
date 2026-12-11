@@ -4,7 +4,7 @@ A local-first userscript toolkit for desktop web Weibo (`https://weibo.com/` and
 
 The in-page interface is in Chinese. All data stays in your browser's userscript storage—there is no project server, telemetry, or cloud sync.
 
-**[Install from Greasy Fork](https://greasyfork.org/scripts/591269-weibo-toolkit-friend-radar)** · [GitHub Releases](https://github.com/Berunkasuteru/weibo-toolkit/releases/latest) · [v0.14.0 Release Notes](docs/releases/v0.14.0.md) · [Report an Issue](https://github.com/Berunkasuteru/weibo-toolkit/issues)
+**[Install from Greasy Fork](https://greasyfork.org/scripts/591269-weibo-toolkit-friend-radar)** · [GitHub Releases](https://github.com/Berunkasuteru/weibo-toolkit/releases/latest) · [v0.14.1 Release Notes](docs/releases/v0.14.1.md) · [Report an Issue](https://github.com/Berunkasuteru/weibo-toolkit/issues)
 
 ## Overview
 

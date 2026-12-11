@@ -579,17 +579,18 @@
     );
   }
 
-  function isValidFollowerStoredState(state, ownerUid) {
-    return Boolean(
-      isPlainObject(state) &&
-        state.schemaVersion === FOLLOWER_SNAPSHOT_SCHEMA_VERSION &&
-        state.ownerUid === ownerUid &&
-        (state.latestSnapshot === null ||
-          (isValidFollowerStoredSnapshot(state.latestSnapshot) &&
-            state.latestSnapshot.ownerUid === ownerUid)) &&
-        Array.isArray(state.events) &&
-        state.events.every(isValidFollowerStoredEvent)
-    );
+  function followerStateError(state, ownerUid) {
+    if (
+      !isPlainObject(state) ||
+      state.schemaVersion !== FOLLOWER_SNAPSHOT_SCHEMA_VERSION ||
+      state.ownerUid !== ownerUid ||
+      (state.latestSnapshot !== null &&
+        (!isValidFollowerStoredSnapshot(state.latestSnapshot) ||
+          state.latestSnapshot.ownerUid !== ownerUid))
+    ) {
+      return "INVALID_FOLLOWER_STATE";
+    }
+    return storedEventsError(state.events, isValidFollowerStoredEvent, "INVALID_FOLLOWER_STATE");
   }
 
   function loadFollowerState(ownerUid) {
@@ -607,11 +608,12 @@
         };
       }
       const state = JSON.parse(raw);
-      if (!isValidFollowerStoredState(state, ownerUid)) {
+      const error = followerStateError(state, ownerUid);
+      if (error) {
         return {
           ok: false,
           failureKind: "STORAGE_ERROR",
-          reason: "FOLLOWER_STATE_SCHEMA_INVALID",
+          reason: error === "INVALID_FOLLOWER_STATE" ? "FOLLOWER_STATE_SCHEMA_INVALID" : error,
         };
       }
       return { ok: true, state, raw };

@@ -169,7 +169,7 @@
     panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-labelledby", "wfr-panel-title");
     panel.setAttribute("tabindex", "-1");
-    const header = createElement("header", null, "wfr-header");
+    const header = createElement("header", null, withBack ? "wfr-header wfr-header-with-back" : "wfr-header");
     const heading = createElement("h2", title);
     heading.id = "wfr-panel-title";
     const closeButton = createElement("button", "关闭", "wfr-button");
@@ -218,6 +218,17 @@
     row.append(strong, span);
     group.append(row);
     return span;
+  }
+
+  // Continue at the first new result, including on the last page when the
+  // load-more button disappears. Each list supplies its safe navigation control.
+  function bindLoadMore(button, list, appendPage, controlSelector) {
+    button.addEventListener("click", () => {
+      const firstNewIndex = list.children.length;
+      appendPage();
+      const firstNew = list.children[firstNewIndex];
+      if (firstNew) firstNew.querySelector(controlSelector).focus();
+    });
   }
 
   function formatUsageMinutes(seconds) {
@@ -480,6 +491,7 @@
     "OWNER_UID_MISMATCH",
     "INVALID_EXPORTED_AT",
     "INVALID_STATE",
+    "DUPLICATE_EVENT_ID",
     "FILE_READ_ERROR",
   ]);
 
@@ -571,6 +583,7 @@
         OWNER_UID_MISMATCH: "备份不属于当前登录账号，未恢复。",
         INVALID_EXPORTED_AT: "备份导出时间无效。",
         INVALID_STATE: "备份中的关系雷达数据无效或不完整。",
+        DUPLICATE_EVENT_ID: "备份中的关系事件或粉丝变化记录含有重复的事件 ID，未恢复。请检查备份文件。",
         FILE_READ_ERROR: "无法读取所选备份文件。",
       };
       return restoreMessages[result.reason] || FAILURE_LABELS.BACKUP_RESTORE_ERROR;
@@ -841,7 +854,7 @@
           more.hidden = shown === group.events.length;
           more.textContent = `加载更多（还有 ${group.events.length - shown} 条）`;
         }
-        more.addEventListener("click", () => { if (stillCurrentOwner()) appendMore(); });
+        bindLoadMore(more, list, () => { if (stillCurrentOwner()) appendMore(); }, "a");
         body.append(createElement("h3", `${group.title}（${group.events.length} 条）`), list, more);
         appendMore();
       }
@@ -1494,7 +1507,7 @@
       "wfr-button"
     );
     followerEventsButton.type = "button";
-    followerEventsButton.addEventListener("click", viewFollowerEvents);
+    followerEventsButton.addEventListener("click", () => viewFollowerEvents());
     actions.append(eventsButton, followerEventsButton);
     body.append(actions);
   }
@@ -1668,6 +1681,10 @@
   // and only the requested events are dropped.
   async function writeFollowerEventsOnly(ownerUid, nextEvents) {
     return await withFollowerStateLock(ownerUid, async () => {
+      const current = determineCurrentUid();
+      if (!current.ok || current.uid !== ownerUid) {
+        return { ok: false, failureKind: "UID_UNAVAILABLE" };
+      }
       const fresh = loadFollowerState(ownerUid);
       if (!fresh.ok) return fresh;
       const next = {
@@ -1699,11 +1716,10 @@
     );
   }
 
-  function sortFollowerEventsNewestFirst(events) {
-    return [...events].sort(
-      (left, right) =>
-        right.observedAt.localeCompare(left.observedAt) ||
-        right.id.localeCompare(left.id)
+  function compareFollowerEventsNewestFirst(left, right) {
+    return (
+      Date.parse(right.observedAt) - Date.parse(left.observedAt) ||
+      right.id.localeCompare(left.id)
     );
   }
 
@@ -1796,16 +1812,9 @@
                 : 0,
           };
     const body = showPanel("粉丝变化", true);
-    const snapshot = state.latestSnapshot;
-    addLine(body, "已有快照", snapshot ? "是" : "否");
-    if (snapshot) {
-      addLine(body, "上次成功更新", formatTime(snapshot.capturedAt));
-      addLine(body, "API 可见粉丝", snapshot.uniqueRecordCount);
-    }
-    const countValue = addLine(body, "变化事件", state.events.length);
-    appendFollowerVisibilityNote(body, snapshot);
-
-    let events = state.events;
+    let events;
+    let matching;
+    let stateSummaryNodes = [];
     let shownLimit = view.shown;
     const notesLoaded = loadFriendNotesState(ownerUid);
     const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
@@ -1851,6 +1860,7 @@
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     const emptyNote = createElement("p", "暂无粉丝变化事件。", "wfr-muted wfr-empty");
+    emptyNote.setAttribute("tabindex", "-1");
     const list = createElement("div", null, "wfr-event-list");
     const moreActions = createElement("div", null, "wfr-actions");
     const moreButton = createElement("button", "加载更多", "wfr-button");
@@ -1870,46 +1880,80 @@
 
     const renderedCards = new Map();
 
+    function applyState(nextState) {
+      events = [...nextState.events].sort(compareFollowerEventsNewestFirst);
+      const facts = createElement("div");
+      const snapshot = nextState.latestSnapshot;
+      addLine(facts, "已有快照", snapshot ? "是" : "否");
+      if (snapshot) {
+        addLine(facts, "上次成功更新", formatTime(snapshot.capturedAt));
+        addLine(facts, "API 可见粉丝", snapshot.uniqueRecordCount);
+      }
+      addLine(facts, "变化事件", events.length);
+      appendFollowerVisibilityNote(facts, snapshot);
+      for (const node of stateSummaryNodes) body.removeChild(node);
+      stateSummaryNodes = [...facts.children];
+      for (const node of stateSummaryNodes) body.insertBefore(node, search);
+    }
+
+    function captureReturnToFollowerEvents(focusEventId) {
+      const savedView = {
+        query: search.value,
+        type: typeSelect.value,
+        shown: shownLimit,
+        scrollTop: Number(body.scrollTop) || 0,
+        focusEventId,
+      };
+      return () => {
+        const current = determineCurrentUid();
+        if (!current.ok || current.uid !== ownerUid) return showToolkitHome();
+        viewFollowerEvents(savedView);
+      };
+    }
+
     function hasActiveFilter() {
       return Boolean(search.value.trim()) || typeSelect.value !== "ALL";
     }
 
-    function currentDesiredEvents() {
-      const allSorted = sortFollowerEventsNewestFirst(events);
-      const selectedType = typeSelect.value;
-      return allSorted.filter(
-        (event) =>
-          (selectedType === "ALL" || event.type === selectedType) &&
-          matchesFollowerEventQuery(event, search.value || "", notedUids)
-      );
+    function updateMoreButton() {
+      const remaining = matching.length - renderedCards.size;
+      moreActions.hidden = remaining <= 0;
+      moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
     }
 
-    // Reconciles the rendered cards with the freshly persisted event list. Cards
-    // that survived keep their nodes; events another tab added since this view
-    // opened appear instead of being silently dropped from the count.
-    function syncList(preserveExistingOrder = false) {
-      const desired = currentDesiredEvents();
-      const visibleDesired = desired.slice(0, shownLimit);
+    // Reconcile on data or filter changes. Pagination and export reuse this
+    // exact result until the next change.
+    function filterEventsAndSync() {
+      const selectedType = typeSelect.value;
+      const query = search.value;
+      matching = events.filter(
+        (event) =>
+          (selectedType === "ALL" || event.type === selectedType) &&
+          matchesFollowerEventQuery(event, query, notedUids)
+      );
+      const visibleDesired = matching.slice(0, shownLimit);
       const visibleIds = new Set(visibleDesired.map((event) => event.id));
       for (const [id, node] of [...renderedCards]) {
         if (visibleIds.has(id)) continue;
         if (node.parentNode) node.parentNode.removeChild(node);
         renderedCards.delete(id);
       }
-      for (const event of visibleDesired) {
-        if (preserveExistingOrder && renderedCards.has(event.id)) continue;
-        const card = renderedCards.get(event.id) || buildEventCard(event);
-        renderedCards.set(event.id, card);
-        list.append(card);
+      for (const [index, event] of visibleDesired.entries()) {
+        let card = renderedCards.get(event.id);
+        if (!card) {
+          card = buildEventCard(event);
+          renderedCards.set(event.id, card);
+        }
+        const atIndex = list.children[index];
+        if (!atIndex) list.append(card);
+        else if (atIndex !== card) list.insertBefore(card, atIndex);
       }
-      const remaining = desired.length - visibleDesired.length;
-      moreActions.hidden = remaining <= 0;
-      moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
-      renderCounts(desired.length);
+      updateMoreButton();
+      renderCounts(matching.length);
+      return visibleDesired;
     }
 
     function renderCounts(matchingCount) {
-      countValue.textContent = String(events.length);
       const noEvents = events.length === 0;
       const noMatches = matchingCount === 0;
       const filtered = hasActiveFilter();
@@ -1939,15 +1983,19 @@
 
     // Local records only: clearing a notification never touches the Weibo
     // relationship, the stored Snapshot, or reconciliation state.
-    function applyLocalWrite(result, failureText) {
+    function applyLocalWrite(result) {
       if (!result.ok) {
-        status.textContent =
-          result.failureKind === "STATE_LOCK_UNAVAILABLE"
-            ? "变化事件暂时无法安全保存，请稍后重试。"
-            : failureText;
+        if (result.failureKind === "UID_UNAVAILABLE") {
+          status.textContent = "无法确认仍是原登录账号。请重新打开粉丝变化。";
+        } else if (result.failureKind === "STATE_LOCK_UNAVAILABLE") {
+          status.textContent = "变化事件暂时无法安全保存，请稍后重试。";
+        } else {
+          status.textContent = "未能确认保存结果。请重新打开粉丝变化核对记录。";
+        }
         return false;
       }
-      events = result.state.events;
+      clearNode(clearAllPanel);
+      applyState(result.state);
       status.textContent = "";
       return true;
     }
@@ -1981,38 +2029,37 @@
       clearButton.addEventListener("click", async () => {
         clearButton.disabled = true;
         const result = await clearFollowerEvent(ownerUid, event.id);
+        if (!panelRoot?.contains(body)) return;
+        const restoreFocus = document.activeElement === document.body || item.contains(document.activeElement);
         clearButton.disabled = false;
-        if (!applyLocalWrite(result, "未能清除这条记录，本地数据未改变。")) {
+        if (!applyLocalWrite(result)) {
+          if (restoreFocus) clearButton.focus();
           return;
         }
         // Targeted reconciliation: surviving cards keep their nodes and the
         // reading position stays where it is.
         shownLimit = Math.max(FRIEND_NOTES_PAGE_SIZE, renderedCards.size);
-        syncList(true);
+        const visibleEvents = filterEventsAndSync();
+        if (restoreFocus) {
+          // Find the cleared event's place in the refreshed order. New events
+          // from another tab can shift the positions of all its neighbors.
+          const neighbor = visibleEvents.find(
+            (candidate) => compareFollowerEventsNewestFirst(candidate, event) > 0
+          ) || visibleEvents[visibleEvents.length - 1];
+          const target = neighbor ? renderedCards.get(neighbor.id).querySelector("a") : emptyNote;
+          target.focus();
+        }
       });
       actions.append(clearButton, createFriendNoteProfileLink(event.uid));
       if (notedUids !== null) {
         const noteButton = createElement(
           "button",
           hasOwn(notedUids, event.uid) ? "友人档案" : "写档案",
-          "wfr-button"
+          "wfr-button wfr-follower-event-note"
         );
         noteButton.type = "button";
         noteButton.addEventListener("click", () => {
-          const savedView = {
-            query: String(search.value || ""),
-            type: typeSelect.value,
-            shown: Math.max(FRIEND_NOTES_PAGE_SIZE, renderedCards.size),
-            scrollTop: Number(body.scrollTop) || 0,
-          };
-          showFriendNoteDetail(ownerUid, event.uid, null, () => {
-            const fresh = loadFollowerState(ownerUid);
-            renderFollowerEvents(
-              ownerUid,
-              fresh.ok ? fresh.state : { ...state, events },
-              savedView
-            );
-          });
+          showFriendNoteDetail(ownerUid, event.uid, null, captureReturnToFollowerEvents(event.id));
         });
         actions.append(noteButton);
       }
@@ -2021,7 +2068,8 @@
     }
 
     function exportFilteredFollowerEvents(format) {
-      const exported = currentDesiredEvents();
+      if (!canExportList(ownerUid, status)) return;
+      const exported = matching;
       const exportedAt = new Date();
       const isCsv = format === "csv";
       const extension = isCsv ? "csv" : "md";
@@ -2031,12 +2079,6 @@
         exportedAt,
         extension
       );
-      const savedView = {
-        query: String(search.value || ""),
-        type: typeSelect.value,
-        shown: Math.max(FRIEND_NOTES_PAGE_SIZE, renderedCards.size),
-        scrollTop: Number(body.scrollTop) || 0,
-      };
       deliverTableExport({
         panelTitle: "已请求浏览器下载粉丝变化",
         failureTitle: "导出粉丝变化",
@@ -2055,14 +2097,7 @@
           : buildFollowerEventExportMarkdown(ownerUid, exported, exportedAt),
         countLabel: "已导出事件数",
         count: exported.length,
-        onBack: () => {
-          const fresh = loadFollowerState(ownerUid);
-          renderFollowerEvents(
-            ownerUid,
-            fresh.ok ? fresh.state : { ...state, events },
-            savedView
-          );
-        },
+        onBack: captureReturnToFollowerEvents(),
       });
     }
 
@@ -2072,18 +2107,21 @@
     exportMdButton.addEventListener("click", () =>
       exportFilteredFollowerEvents("markdown")
     );
-    typeSelect.addEventListener("change", () => {
+    function resetFilteredList() {
       shownLimit = FRIEND_NOTES_PAGE_SIZE;
-      syncList(false);
-    });
-    search.addEventListener("input", () => {
-      shownLimit = FRIEND_NOTES_PAGE_SIZE;
-      syncList(false);
-    });
-    moreButton.addEventListener("click", () => {
+      filterEventsAndSync();
+    }
+    typeSelect.addEventListener("change", resetFilteredList);
+    search.addEventListener("input", resetFilteredList);
+    bindLoadMore(moreButton, list, () => {
       shownLimit += FRIEND_NOTES_PAGE_SIZE;
-      syncList(false);
-    });
+      for (const event of matching.slice(renderedCards.size, shownLimit)) {
+        const card = buildEventCard(event);
+        renderedCards.set(event.id, card);
+        list.append(card);
+      }
+      updateMoreButton();
+    }, "a");
 
     clearAllButton.addEventListener("click", () => {
       if (hasActiveFilter() || !events.length) return;
@@ -2105,7 +2143,10 @@
       const confirm = createElement("button", "确认清空", "wfr-button");
       cancel.type = "button";
       confirm.type = "button";
-      cancel.addEventListener("click", () => clearNode(clearAllPanel));
+      cancel.addEventListener("click", () => {
+        clearNode(clearAllPanel);
+        clearAllButton.focus();
+      });
       // The identities the user is actually confirming, captured while the
       // confirmation is shown. Only these are cleared.
       const confirmedIds = events.map((event) => event.id);
@@ -2114,32 +2155,38 @@
         cancel.disabled = true;
         confirm.disabled = true;
         const result = await clearFollowerEvents(ownerUid, confirmedIds);
-        clearNode(clearAllPanel);
-        if (!applyLocalWrite(result, "未能清空变化记录，本地数据未改变。")) {
-          return;
+        if (!panelRoot?.contains(body)) return;
+        const restoreFocus = confirmation.contains(document.activeElement) || document.activeElement === document.body;
+        if (applyLocalWrite(result)) resetFilteredList();
+        else clearNode(clearAllPanel);
+        if (restoreFocus) {
+          if (!clearAllButton.hidden) clearAllButton.focus();
+          else if (!emptyNote.hidden) emptyNote.focus();
+          else search.focus();
         }
-        shownLimit = FRIEND_NOTES_PAGE_SIZE;
-        syncList();
       });
       confirmActions.append(cancel, confirm);
       confirmation.append(confirmActions);
       clearAllPanel.append(confirmation);
+      cancel.focus();
     });
 
-    syncList();
+    applyState(state);
+    filterEventsAndSync();
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
+    if (typeof rawView.focusEventId === "string") {
+      const noteButton = renderedCards.get(rawView.focusEventId)?.querySelector(".wfr-follower-event-note");
+      (noteButton || (search.hidden ? emptyNote : search)).focus();
+    }
   }
 
-  function viewFollowerEvents() {
+  function viewFollowerEvents(viewState) {
     const owner = determineCurrentUid();
-    if (!owner.ok) {
-      showFollowerFailure(owner);
-      return;
-    }
-    const loaded = loadFollowerState(owner.uid);
+    const loaded = owner.ok ? loadFollowerState(owner.uid) : owner;
     if (!loaded.ok) {
-      showFollowerFailure(loaded);
+      const body = showPanel("读取粉丝变化失败", true);
+      appendFollowerFailureDetails(body, loaded);
       return;
     }
-    renderFollowerEvents(owner.uid, loaded.state);
+    renderFollowerEvents(owner.uid, loaded.state, viewState);
   }

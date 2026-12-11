@@ -1260,7 +1260,7 @@
     const mountUidLookupControl = (triggerActions) => {
       const triggerButton = createFriendNoteButton("按 UID 新建/查看档案");
       triggerActions.append(triggerButton);
-      const box = createElement("div");
+      const box = createElement("div", null, "wfr-uid-lookup");
       box.hidden = true;
       let input = null;
       let errorNode = null;
@@ -1270,12 +1270,15 @@
         triggerButton.hidden = false;
         input = null;
         errorNode = null;
+        triggerButton.focus();
       };
       const submit = () => {
         if (!input) return;
         const uid = normalizeStableUid(input.value);
         if (uid === null) {
           errorNode.textContent = "请输入有效的纯数字 UID（不能以 0 开头）。";
+          input.setAttribute("aria-invalid", "true");
+          input.focus();
           return;
         }
         openSubjectFromManager(uid);
@@ -1286,15 +1289,24 @@
         box.hidden = false;
         input = createElement("input", null, "wfr-hygiene-input");
         input.type = "text";
+        input.inputMode = "numeric";
         input.placeholder = "输入纯数字 UID，例如 123456789";
         input.setAttribute("aria-label", "按 UID 打开友人档案");
+        input.setAttribute("aria-describedby", "wfr-uid-lookup-error");
+        input.addEventListener("input", () => {
+          if (!errorNode.textContent) return;
+          errorNode.textContent = "";
+          input.setAttribute("aria-invalid", "false");
+        });
         input.addEventListener("keydown", (event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isFriendNoteImeKeyEvent(event)) {
             event.preventDefault();
             submit();
           }
         });
         errorNode = createElement("p", "", "wfr-error");
+        errorNode.id = "wfr-uid-lookup-error";
+        errorNode.setAttribute("role", "status");
         const actions = createElement("div", null, "wfr-actions");
         const openButton = createFriendNoteButton("打开档案", "wfr-button wfr-primary");
         const cancelButton = createFriendNoteButton("取消");
@@ -1302,6 +1314,7 @@
         cancelButton.addEventListener("click", closeBox);
         actions.append(openButton, cancelButton);
         box.append(input, errorNode, actions);
+        input.focus();
       });
       return box;
     };
@@ -1465,6 +1478,7 @@
     }
 
     function exportFilteredNotes(format) {
+      if (!canExportList(ownerUid, summary)) return;
       const exportedAt = new Date();
       const isCsv = format === "csv";
       const extension = isCsv ? "csv" : "md";
@@ -1518,7 +1532,7 @@
       view.scrollTop = 0;
       renderList();
     });
-    moreButton.addEventListener("click", () => renderMore());
+    bindLoadMore(moreButton, list, renderMore, "button");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
   }

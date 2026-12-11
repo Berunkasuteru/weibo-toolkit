@@ -156,6 +156,7 @@
 
     if (overview.current !== null && loaded.state.latestSnapshot !== null) {
       const records = loaded.state.latestSnapshot.records;
+      const historyCounts = countEventsBySubject(loaded.state.events);
       const notesLoaded = loadFriendNotesState(ownerUid);
       const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
 
@@ -240,10 +241,7 @@
         }
         const actions = createElement("div", null, "wfr-actions");
         actions.append(createFriendNoteProfileLink(record.uid));
-        const eventCount = eventsForSubject(
-          loaded.state.events,
-          record.uid
-        ).length;
+        const eventCount = historyCounts.get(record.uid) || 0;
         if (eventCount > 0) {
           const timelineButton = createElement(
             "button",
@@ -278,7 +276,7 @@
         shown += next.length;
         const remaining = matching.length - shown;
         moreActions.hidden = remaining <= 0;
-        moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
+        moreButton.textContent = `加载更多（还有 ${remaining} 个账号）`;
       }
 
       function renderList(
@@ -309,6 +307,7 @@
       }
 
       function exportFilteredOverview(format) {
+        if (!canExportList(ownerUid, summary)) return;
         const exportedAt = new Date();
         const isCsv = format === "csv";
         const extension = isCsv ? "csv" : "md";
@@ -370,7 +369,7 @@
         view.scrollTop = 0;
         renderList();
       });
-      moreButton.addEventListener("click", () => renderMore());
+      bindLoadMore(moreButton, list, renderMore, "a");
       renderList(view.shown, view.scrollTop);
     }
   }

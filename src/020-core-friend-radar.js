@@ -3,7 +3,7 @@
   const REQUEST_DELAY_MS = 750;
   const OBJECT_URL_REVOKE_DELAY_MS = 1000;
   const MAX_REQUESTS = 500;
-  const APP_VERSION = "0.14.0";
+  const APP_VERSION = "0.14.1";
   const SCHEMA_VERSION = 1;
   const STORAGE_PREFIX = "weiboToolkit.friendRadar.v1.";
   const FOLLOWER_SNAPSHOT_SCHEMA_VERSION = 1;
@@ -120,6 +120,23 @@
     "相册",
   ]);
   const CHANGELOG_BY_VERSION = Object.freeze({
+    "0.14.1": Object.freeze({
+      improved: Object.freeze([
+        "调整面板标题、事件卡片字段和按钮文字的对齐，窄窗口下更新与回看按钮显示在说明下方",
+        "按 UID 打开档案、展开粉丝体检筛选和加载更多结果时，键盘焦点跟随当前操作",
+        "关系事件和关注名单按账号显示剩余数量，绘制列表时一次统计各账号的历史事件数",
+        "粉丝变化翻页和导出复用筛选结果，移除记录按搜索结果导出并显示条数",
+        "单个移除默认聚焦取消，批量移除的确认按钮旁保留不可自动恢复的提示",
+      ]),
+      fixed: Object.freeze([
+        "普通单聊切换后会更新导出按钮，导出结果只在所属登录账号和会话中显示",
+        "选择文件或读取私信时切换会话或登录账号会停止导出，文件写入期间显示保存状态",
+        "导出列表及恢复备份写入前再次核对登录账号，拒绝恢复事件 ID 重复的备份",
+        "关系事件标为已读后保留操作位置，关闭详情后不再因保存完成而重新弹出",
+        "清除粉丝变化前再次核对登录账号，按观察时间刷新列表及对应的粉丝快照信息",
+        "从友人档案返回粉丝变化时恢复卡片焦点，批量移除停止后将焦点移到结果",
+      ]),
+    }),
     "0.14.0": Object.freeze({
       added: Object.freeze([
         "可单独隐藏右栏「你可能感兴趣的人」，也可直接点选有标题的卡片来屏蔽，支持撤销和逐项恢复",
@@ -1116,16 +1133,29 @@
     );
   }
 
-  function isValidStoredState(state, ownerUid) {
-    return Boolean(
-      isPlainObject(state) &&
-        state.schemaVersion === SCHEMA_VERSION &&
-        state.ownerUid === ownerUid &&
-        (state.latestSnapshot === null ||
-          isValidStoredSnapshot(state.latestSnapshot)) &&
-        Array.isArray(state.events) &&
-        state.events.every(isValidStoredEvent)
-    );
+  // Marking and clearing both target IDs. A repeated ID would affect more
+  // than the event the user chose, even if both records are valid in isolation.
+  function storedEventsError(events, validEvent, invalidReason) {
+    if (!Array.isArray(events)) return invalidReason;
+    const ids = new Set();
+    for (const event of events) {
+      if (!validEvent(event)) return invalidReason;
+      if (ids.has(event.id)) return "DUPLICATE_EVENT_ID";
+      ids.add(event.id);
+    }
+    return null;
+  }
+
+  function radarStateError(state, ownerUid) {
+    if (
+      !isPlainObject(state) ||
+      state.schemaVersion !== SCHEMA_VERSION ||
+      state.ownerUid !== ownerUid ||
+      (state.latestSnapshot !== null && !isValidStoredSnapshot(state.latestSnapshot))
+    ) {
+      return "INVALID_STATE";
+    }
+    return storedEventsError(state.events, isValidStoredEvent, "INVALID_STATE");
   }
 
   function loadState(ownerUid) {
@@ -1139,8 +1169,13 @@
         return { ok: false, failureKind: "STORAGE_ERROR", reason: "STATE_NOT_STRING" };
       }
       const state = JSON.parse(raw);
-      if (!isValidStoredState(state, ownerUid)) {
-        return { ok: false, failureKind: "STORAGE_ERROR", reason: "STATE_SCHEMA_INVALID" };
+      const error = radarStateError(state, ownerUid);
+      if (error) {
+        return {
+          ok: false,
+          failureKind: "STORAGE_ERROR",
+          reason: error === "INVALID_STATE" ? "STATE_SCHEMA_INVALID" : error,
+        };
       }
       return { ok: true, state, raw };
     } catch (error) {

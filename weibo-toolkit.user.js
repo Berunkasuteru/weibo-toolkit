@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Weibo Toolkit - Friend Radar
 // @namespace    local.weibo-toolkit
-// @version      0.14.0
+// @version      0.14.1
 // @description  Local-first Weibo toolkit with private friend notes, relationship tracking, follower tools, PM export, and optional page enhancements.
 // @match        https://weibo.com/*
 // @match        https://api.weibo.com/chat*
@@ -477,9 +477,10 @@
     const ROOT_ID = "wfr-pm-export-root";
     let generation = 0;
     let task = null;
+    let choosingFile = false;
     let root = null;
     let scheduled = false;
-    let controlParticipantUid = null;
+    let controlConversation = null;
 
     function setUi(mode, text) {
       if (!root) return;
@@ -503,15 +504,34 @@
       if (root.dataset.mode !== mode) root.dataset.mode = mode;
     }
 
+    function sameConversation(context, session) {
+      return context.ok && context.ownerUid === session?.ownerUid &&
+        context.participantUid === session.participantUid;
+    }
+
+    function setIdleUi(context, statusContext, text) {
+      if (!context.ok) {
+        controlConversation = null;
+        setUi("disabled", "仅支持当前普通单聊");
+        return;
+      }
+      controlConversation = { ownerUid: context.ownerUid, participantUid: context.participantUid };
+      setUi("idle", sameConversation(context, statusContext) ? text : "");
+    }
+
     const privateMessagePickerWindow = resolveSaveFilePickerWindow;
 
     function ensureControl() {
       scheduled = false;
       const context = privateMessageConversationContext();
+      // Abort pending reads even when the chat surface itself disappears.
+      // A file already being committed must finish without exposing its status.
+      const switched = task && !sameConversation(context, task.session);
+      if (switched && !task.cancelled && !task.saving) cancelExport();
       const messageSurface = document.querySelector(".right-container .message");
       if (!messageSurface) {
         root = null;
-        controlParticipantUid = null;
+        controlConversation = null;
         return;
       }
       const existing = document.getElementById(ROOT_ID);
@@ -551,20 +571,13 @@
         root.append(button, status, checkpoint);
         messageSurface.append(root);
       }
-      if (task?.cancelled) setUi("disabled", "正在取消…");
+      if (switched) setUi("disabled", "");
+      else if (choosingFile) setUi("disabled", "正在选择保存位置…");
+      else if (task?.saving) setUi("disabled", "正在保存文件…");
+      else if (task?.cancelled) setUi("disabled", "正在取消…");
       else if (task?.checkpoint) setUi("checkpoint", task.progress);
       else if (task) setUi("running", task.progress);
-      else if (context.ok) {
-        const status =
-          controlParticipantUid === context.participantUid
-            ? root.querySelector("span")?.textContent || ""
-            : "";
-        controlParticipantUid = context.participantUid;
-        setUi("idle", status);
-      } else {
-        controlParticipantUid = null;
-        setUi("disabled", "仅支持当前普通单聊");
-      }
+      else setIdleUi(context, controlConversation, root.querySelector("span")?.textContent);
     }
 
     function scheduleEnsure() {
@@ -649,35 +662,6 @@
       });
     }
 
-    function waitForAutomaticRest(session, token, delayMs = AUTO_REST_MS) {
-      throwIfStale(session, token);
-      const activeTask = task;
-      activeTask.controller = null;
-      activeTask.resting = true;
-      activeTask.progress = `已读取 ${activeTask.recordsRead} 条 · 长对话短暂休息中…`;
-      setUi("running", activeTask.progress);
-      return new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          activeTask.restCancel = null;
-          activeTask.resting = false;
-          try {
-            throwIfStale(session, token);
-            activeTask.progress = `正在读取：${activeTask.recordsRead} 条 · ${activeTask.pagesRead} 页`;
-            setUi("running", activeTask.progress);
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
-        }, delayMs);
-        activeTask.restCancel = () => {
-          clearTimeout(timeout);
-          activeTask.restCancel = null;
-          activeTask.resting = false;
-          reject(new Error("USER_CANCELLED"));
-        };
-      });
-    }
-
     function handleCheckpointAction(action) {
       const checkpoint = task?.checkpoint;
       if (!checkpoint) return;
@@ -708,12 +692,12 @@
         requestNumber += 1
       ) {
         throwIfStale(session, token);
-        if (requestNumber > 1) {
-          await new Promise((resolve) => setTimeout(resolve, REQUEST_DELAY_MS));
-          throwIfStale(session, token);
-        }
         const controller = new AbortController();
         task.controller = controller;
+        if (requestNumber > 1) {
+          await cancellableDelay(REQUEST_DELAY_MS, controller.signal);
+          throwIfStale(session, token);
+        }
         const data = await requestPage(session, cursor, controller);
         throwIfStale(session, token);
         const page = validatePrivateMessagePage(data, cursor, seenIds);
@@ -736,7 +720,6 @@
         }
         registerPrivateMessageCursor(seenCursors, page.nextCursor);
         cursor = page.nextCursor;
-        task.pagesRead = requestNumber;
         task.recordsRead = newestToOldest.length;
         task.progress = `正在读取：${newestToOldest.length} 条 · ${requestNumber} 页`;
         setUi("running", task.progress);
@@ -746,8 +729,13 @@
           MAX_PM_HISTORY_REQUESTS
         );
         if (boundary === "AUTO_REST") {
-          await waitForAutomaticRest(session, token);
+          const reading = task.progress;
+          task.progress = `已读取 ${task.recordsRead} 条 · 长对话短暂休息中…`;
+          setUi("running", task.progress);
+          await cancellableDelay(AUTO_REST_MS, controller.signal);
           throwIfStale(session, token);
+          task.progress = reading;
+          setUi("running", reading);
         } else if (boundary === "SAFETY_FUSE") {
           const outcome = await waitForSafetyFuse();
           if (outcome === "CANCELLED") throw new Error("USER_CANCELLED");
@@ -804,18 +792,21 @@
     // any network work, because the user activation would otherwise be gone by
     // the time a long conversation finished reading.
     async function beginExport() {
-      const picker = privateMessagePickerWindow();
-      if (picker === null) {
-        await startExport();
-        return;
-      }
+      if (choosingFile) return;
       const context = privateMessageConversationContext();
       if (!context.ok) {
         setUi("disabled", "仅支持当前普通单聊");
         return;
       }
+      const picker = privateMessagePickerWindow();
+      if (picker === null) {
+        await startExport(context);
+        return;
+      }
       const startedAt = new Date();
       let fileHandle;
+      choosingFile = true;
+      setUi("disabled", "正在选择保存位置…");
       try {
         fileHandle = await picker.showSaveFilePicker.call(picker, {
           suggestedName: privateMessageFilename(
@@ -833,13 +824,19 @@
       } catch (error) {
         // Cancelling is a normal outcome, not an export failure, and nothing is
         // written to Downloads instead.
-        setUi(
-          "idle",
+        setIdleUi(
+          privateMessageConversationContext(),
+          context,
           error?.name === "AbortError" ? "已取消" : "未能选择保存位置，未开始导出"
         );
         return;
+      } finally {
+        choosingFile = false;
+        scheduleEnsure();
       }
-      await startExport({ fileHandle, startedAt });
+      // The filename and the first page request belong to the same conversation.
+      // collectHistory checks both captured UIDs before making that request.
+      await startExport(context, { fileHandle, startedAt });
     }
 
     function failureText(code) {
@@ -867,12 +864,7 @@
       return messages[code] || "导出失败，未生成文件";
     }
 
-    async function startExport(options = {}) {
-      const context = privateMessageConversationContext();
-      if (!context.ok) {
-        setUi("disabled", "仅支持当前普通单聊");
-        return;
-      }
+    async function startExport(context, options = {}) {
       const token = ++generation;
       const session = {
         ownerUid: context.ownerUid,
@@ -884,11 +876,10 @@
       };
       task = {
         token,
+        session,
         controller: null,
         checkpoint: null,
-        resting: false,
-        restCancel: null,
-        pagesRead: 0,
+        saving: false,
         recordsRead: 0,
         progress: "正在读取：0 条 · 0 页",
       };
@@ -910,6 +901,8 @@
           session.participantUid
         );
         if (options.fileHandle) {
+          task.saving = true;
+          setUi("disabled", "正在保存文件…");
           await writeMarkdownToChosenFile(options.fileHandle, markdown);
         } else {
           downloadMarkdown(markdown, filename);
@@ -920,8 +913,9 @@
           bytes >= 1024 * 1024
             ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
             : `${Math.ceil(bytes / 1024)} KB`;
-        setUi(
-          "idle",
+        setIdleUi(
+          privateMessageConversationContext(),
+          session,
           `${result.termination === "NATURAL_END" ? "已导出" : "已导出当前已读取"} ${result.records.length.toLocaleString()} 条 · ${characterCount.toLocaleString()} 字符 · ${size}`
         );
       } catch (error) {
@@ -931,8 +925,8 @@
             : error?.message || error?.name;
         if (task?.token === token) {
           const visible = privateMessageConversationContext();
-          if (visible.ok) controlParticipantUid = visible.participantUid;
-          setUi("idle", failureText(code));
+          const contextChanged = code === "ACCOUNT_CHANGED" || code === "CONVERSATION_CHANGED";
+          setIdleUi(visible, contextChanged ? visible : session, failureText(code));
         }
       } finally {
         if (task?.token === token) {
@@ -945,14 +939,13 @@
     }
 
     function cancelExport() {
-      if (!task) return;
+      if (!task || task.saving) return;
       if (task.checkpoint) {
         handleCheckpointAction("cancel");
         return;
       }
       generation += 1;
       task.cancelled = true;
-      task.restCancel?.();
       task.controller?.abort();
       setUi("disabled", "正在取消…");
     }
@@ -979,15 +972,37 @@
     `;
     document.head.append(style);
     ensureControl();
-    const observer = new MutationObserver(scheduleEnsure);
-    observer.observe(document.body, { childList: true, subtree: true });
+    // Weibo can switch the selected session or initialize the chat header by
+    // changing classes on existing nodes.
+    const observer = new MutationObserver((mutations) => {
+      const chatChanged = mutations.some(({ type, target }) => {
+        if (type === "childList") return true;
+        if (type === "characterData") {
+          return target.parentElement?.closest(
+            ".user .hidden, .sessionlist.active .hidden, .sessionlist.active .username"
+          );
+        }
+        return (
+          target.classList.contains("sessionlist") ||
+          target.closest(".right-container .message header")
+        );
+      });
+      if (chatChanged) scheduleEnsure();
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class"],
+      characterData: true,
+    });
   }
 
   const ENDPOINT = "/ajax/friendships/friends";
   const REQUEST_DELAY_MS = 750;
   const OBJECT_URL_REVOKE_DELAY_MS = 1000;
   const MAX_REQUESTS = 500;
-  const APP_VERSION = "0.14.0";
+  const APP_VERSION = "0.14.1";
   const SCHEMA_VERSION = 1;
   const STORAGE_PREFIX = "weiboToolkit.friendRadar.v1.";
   const FOLLOWER_SNAPSHOT_SCHEMA_VERSION = 1;
@@ -1104,6 +1119,23 @@
     "相册",
   ]);
   const CHANGELOG_BY_VERSION = Object.freeze({
+    "0.14.1": Object.freeze({
+      improved: Object.freeze([
+        "调整面板标题、事件卡片字段和按钮文字的对齐，窄窗口下更新与回看按钮显示在说明下方",
+        "按 UID 打开档案、展开粉丝体检筛选和加载更多结果时，键盘焦点跟随当前操作",
+        "关系事件和关注名单按账号显示剩余数量，绘制列表时一次统计各账号的历史事件数",
+        "粉丝变化翻页和导出复用筛选结果，移除记录按搜索结果导出并显示条数",
+        "单个移除默认聚焦取消，批量移除的确认按钮旁保留不可自动恢复的提示",
+      ]),
+      fixed: Object.freeze([
+        "普通单聊切换后会更新导出按钮，导出结果只在所属登录账号和会话中显示",
+        "选择文件或读取私信时切换会话或登录账号会停止导出，文件写入期间显示保存状态",
+        "导出列表及恢复备份写入前再次核对登录账号，拒绝恢复事件 ID 重复的备份",
+        "关系事件标为已读后保留操作位置，关闭详情后不再因保存完成而重新弹出",
+        "清除粉丝变化前再次核对登录账号，按观察时间刷新列表及对应的粉丝快照信息",
+        "从友人档案返回粉丝变化时恢复卡片焦点，批量移除停止后将焦点移到结果",
+      ]),
+    }),
     "0.14.0": Object.freeze({
       added: Object.freeze([
         "可单独隐藏右栏「你可能感兴趣的人」，也可直接点选有标题的卡片来屏蔽，支持撤销和逐项恢复",
@@ -2100,16 +2132,29 @@
     );
   }
 
-  function isValidStoredState(state, ownerUid) {
-    return Boolean(
-      isPlainObject(state) &&
-        state.schemaVersion === SCHEMA_VERSION &&
-        state.ownerUid === ownerUid &&
-        (state.latestSnapshot === null ||
-          isValidStoredSnapshot(state.latestSnapshot)) &&
-        Array.isArray(state.events) &&
-        state.events.every(isValidStoredEvent)
-    );
+  // Marking and clearing both target IDs. A repeated ID would affect more
+  // than the event the user chose, even if both records are valid in isolation.
+  function storedEventsError(events, validEvent, invalidReason) {
+    if (!Array.isArray(events)) return invalidReason;
+    const ids = new Set();
+    for (const event of events) {
+      if (!validEvent(event)) return invalidReason;
+      if (ids.has(event.id)) return "DUPLICATE_EVENT_ID";
+      ids.add(event.id);
+    }
+    return null;
+  }
+
+  function radarStateError(state, ownerUid) {
+    if (
+      !isPlainObject(state) ||
+      state.schemaVersion !== SCHEMA_VERSION ||
+      state.ownerUid !== ownerUid ||
+      (state.latestSnapshot !== null && !isValidStoredSnapshot(state.latestSnapshot))
+    ) {
+      return "INVALID_STATE";
+    }
+    return storedEventsError(state.events, isValidStoredEvent, "INVALID_STATE");
   }
 
   function loadState(ownerUid) {
@@ -2123,8 +2168,13 @@
         return { ok: false, failureKind: "STORAGE_ERROR", reason: "STATE_NOT_STRING" };
       }
       const state = JSON.parse(raw);
-      if (!isValidStoredState(state, ownerUid)) {
-        return { ok: false, failureKind: "STORAGE_ERROR", reason: "STATE_SCHEMA_INVALID" };
+      const error = radarStateError(state, ownerUid);
+      if (error) {
+        return {
+          ok: false,
+          failureKind: "STORAGE_ERROR",
+          reason: error === "INVALID_STATE" ? "STATE_SCHEMA_INVALID" : error,
+        };
       }
       return { ok: true, state, raw };
     } catch (error) {
@@ -3090,17 +3140,18 @@
     );
   }
 
-  function isValidFollowerStoredState(state, ownerUid) {
-    return Boolean(
-      isPlainObject(state) &&
-        state.schemaVersion === FOLLOWER_SNAPSHOT_SCHEMA_VERSION &&
-        state.ownerUid === ownerUid &&
-        (state.latestSnapshot === null ||
-          (isValidFollowerStoredSnapshot(state.latestSnapshot) &&
-            state.latestSnapshot.ownerUid === ownerUid)) &&
-        Array.isArray(state.events) &&
-        state.events.every(isValidFollowerStoredEvent)
-    );
+  function followerStateError(state, ownerUid) {
+    if (
+      !isPlainObject(state) ||
+      state.schemaVersion !== FOLLOWER_SNAPSHOT_SCHEMA_VERSION ||
+      state.ownerUid !== ownerUid ||
+      (state.latestSnapshot !== null &&
+        (!isValidFollowerStoredSnapshot(state.latestSnapshot) ||
+          state.latestSnapshot.ownerUid !== ownerUid))
+    ) {
+      return "INVALID_FOLLOWER_STATE";
+    }
+    return storedEventsError(state.events, isValidFollowerStoredEvent, "INVALID_FOLLOWER_STATE");
   }
 
   function loadFollowerState(ownerUid) {
@@ -3118,11 +3169,12 @@
         };
       }
       const state = JSON.parse(raw);
-      if (!isValidFollowerStoredState(state, ownerUid)) {
+      const error = followerStateError(state, ownerUid);
+      if (error) {
         return {
           ok: false,
           failureKind: "STORAGE_ERROR",
-          reason: "FOLLOWER_STATE_SCHEMA_INVALID",
+          reason: error === "INVALID_FOLLOWER_STATE" ? "FOLLOWER_STATE_SCHEMA_INVALID" : error,
         };
       }
       return { ok: true, state, raw };
@@ -6104,7 +6156,7 @@
     if (changelog === null) return false;
     let body;
     try {
-      body = showPanel(`Weibo Toolkit v${version} 新功能`);
+      body = showPanel(`Weibo Toolkit v${version} 更新说明`);
       appendChangelogSections(body, changelog);
       const actions = createElement("div", null, "wfr-actions");
       const acknowledge = createElement(
@@ -7460,7 +7512,7 @@
     panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-labelledby", "wfr-panel-title");
     panel.setAttribute("tabindex", "-1");
-    const header = createElement("header", null, "wfr-header");
+    const header = createElement("header", null, withBack ? "wfr-header wfr-header-with-back" : "wfr-header");
     const heading = createElement("h2", title);
     heading.id = "wfr-panel-title";
     const closeButton = createElement("button", "关闭", "wfr-button");
@@ -7509,6 +7561,17 @@
     row.append(strong, span);
     group.append(row);
     return span;
+  }
+
+  // Continue at the first new result, including on the last page when the
+  // load-more button disappears. Each list supplies its safe navigation control.
+  function bindLoadMore(button, list, appendPage, controlSelector) {
+    button.addEventListener("click", () => {
+      const firstNewIndex = list.children.length;
+      appendPage();
+      const firstNew = list.children[firstNewIndex];
+      if (firstNew) firstNew.querySelector(controlSelector).focus();
+    });
   }
 
   function formatUsageMinutes(seconds) {
@@ -7771,6 +7834,7 @@
     "OWNER_UID_MISMATCH",
     "INVALID_EXPORTED_AT",
     "INVALID_STATE",
+    "DUPLICATE_EVENT_ID",
     "FILE_READ_ERROR",
   ]);
 
@@ -7862,6 +7926,7 @@
         OWNER_UID_MISMATCH: "备份不属于当前登录账号，未恢复。",
         INVALID_EXPORTED_AT: "备份导出时间无效。",
         INVALID_STATE: "备份中的关系雷达数据无效或不完整。",
+        DUPLICATE_EVENT_ID: "备份中的关系事件或粉丝变化记录含有重复的事件 ID，未恢复。请检查备份文件。",
         FILE_READ_ERROR: "无法读取所选备份文件。",
       };
       return restoreMessages[result.reason] || FAILURE_LABELS.BACKUP_RESTORE_ERROR;
@@ -8132,7 +8197,7 @@
           more.hidden = shown === group.events.length;
           more.textContent = `加载更多（还有 ${group.events.length - shown} 条）`;
         }
-        more.addEventListener("click", () => { if (stillCurrentOwner()) appendMore(); });
+        bindLoadMore(more, list, () => { if (stillCurrentOwner()) appendMore(); }, "a");
         body.append(createElement("h3", `${group.title}（${group.events.length} 条）`), list, more);
         appendMore();
       }
@@ -8785,7 +8850,7 @@
       "wfr-button"
     );
     followerEventsButton.type = "button";
-    followerEventsButton.addEventListener("click", viewFollowerEvents);
+    followerEventsButton.addEventListener("click", () => viewFollowerEvents());
     actions.append(eventsButton, followerEventsButton);
     body.append(actions);
   }
@@ -8959,6 +9024,10 @@
   // and only the requested events are dropped.
   async function writeFollowerEventsOnly(ownerUid, nextEvents) {
     return await withFollowerStateLock(ownerUid, async () => {
+      const current = determineCurrentUid();
+      if (!current.ok || current.uid !== ownerUid) {
+        return { ok: false, failureKind: "UID_UNAVAILABLE" };
+      }
       const fresh = loadFollowerState(ownerUid);
       if (!fresh.ok) return fresh;
       const next = {
@@ -8990,11 +9059,10 @@
     );
   }
 
-  function sortFollowerEventsNewestFirst(events) {
-    return [...events].sort(
-      (left, right) =>
-        right.observedAt.localeCompare(left.observedAt) ||
-        right.id.localeCompare(left.id)
+  function compareFollowerEventsNewestFirst(left, right) {
+    return (
+      Date.parse(right.observedAt) - Date.parse(left.observedAt) ||
+      right.id.localeCompare(left.id)
     );
   }
 
@@ -9087,16 +9155,9 @@
                 : 0,
           };
     const body = showPanel("粉丝变化", true);
-    const snapshot = state.latestSnapshot;
-    addLine(body, "已有快照", snapshot ? "是" : "否");
-    if (snapshot) {
-      addLine(body, "上次成功更新", formatTime(snapshot.capturedAt));
-      addLine(body, "API 可见粉丝", snapshot.uniqueRecordCount);
-    }
-    const countValue = addLine(body, "变化事件", state.events.length);
-    appendFollowerVisibilityNote(body, snapshot);
-
-    let events = state.events;
+    let events;
+    let matching;
+    let stateSummaryNodes = [];
     let shownLimit = view.shown;
     const notesLoaded = loadFriendNotesState(ownerUid);
     const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
@@ -9142,6 +9203,7 @@
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     const emptyNote = createElement("p", "暂无粉丝变化事件。", "wfr-muted wfr-empty");
+    emptyNote.setAttribute("tabindex", "-1");
     const list = createElement("div", null, "wfr-event-list");
     const moreActions = createElement("div", null, "wfr-actions");
     const moreButton = createElement("button", "加载更多", "wfr-button");
@@ -9161,46 +9223,80 @@
 
     const renderedCards = new Map();
 
+    function applyState(nextState) {
+      events = [...nextState.events].sort(compareFollowerEventsNewestFirst);
+      const facts = createElement("div");
+      const snapshot = nextState.latestSnapshot;
+      addLine(facts, "已有快照", snapshot ? "是" : "否");
+      if (snapshot) {
+        addLine(facts, "上次成功更新", formatTime(snapshot.capturedAt));
+        addLine(facts, "API 可见粉丝", snapshot.uniqueRecordCount);
+      }
+      addLine(facts, "变化事件", events.length);
+      appendFollowerVisibilityNote(facts, snapshot);
+      for (const node of stateSummaryNodes) body.removeChild(node);
+      stateSummaryNodes = [...facts.children];
+      for (const node of stateSummaryNodes) body.insertBefore(node, search);
+    }
+
+    function captureReturnToFollowerEvents(focusEventId) {
+      const savedView = {
+        query: search.value,
+        type: typeSelect.value,
+        shown: shownLimit,
+        scrollTop: Number(body.scrollTop) || 0,
+        focusEventId,
+      };
+      return () => {
+        const current = determineCurrentUid();
+        if (!current.ok || current.uid !== ownerUid) return showToolkitHome();
+        viewFollowerEvents(savedView);
+      };
+    }
+
     function hasActiveFilter() {
       return Boolean(search.value.trim()) || typeSelect.value !== "ALL";
     }
 
-    function currentDesiredEvents() {
-      const allSorted = sortFollowerEventsNewestFirst(events);
-      const selectedType = typeSelect.value;
-      return allSorted.filter(
-        (event) =>
-          (selectedType === "ALL" || event.type === selectedType) &&
-          matchesFollowerEventQuery(event, search.value || "", notedUids)
-      );
+    function updateMoreButton() {
+      const remaining = matching.length - renderedCards.size;
+      moreActions.hidden = remaining <= 0;
+      moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
     }
 
-    // Reconciles the rendered cards with the freshly persisted event list. Cards
-    // that survived keep their nodes; events another tab added since this view
-    // opened appear instead of being silently dropped from the count.
-    function syncList(preserveExistingOrder = false) {
-      const desired = currentDesiredEvents();
-      const visibleDesired = desired.slice(0, shownLimit);
+    // Reconcile on data or filter changes. Pagination and export reuse this
+    // exact result until the next change.
+    function filterEventsAndSync() {
+      const selectedType = typeSelect.value;
+      const query = search.value;
+      matching = events.filter(
+        (event) =>
+          (selectedType === "ALL" || event.type === selectedType) &&
+          matchesFollowerEventQuery(event, query, notedUids)
+      );
+      const visibleDesired = matching.slice(0, shownLimit);
       const visibleIds = new Set(visibleDesired.map((event) => event.id));
       for (const [id, node] of [...renderedCards]) {
         if (visibleIds.has(id)) continue;
         if (node.parentNode) node.parentNode.removeChild(node);
         renderedCards.delete(id);
       }
-      for (const event of visibleDesired) {
-        if (preserveExistingOrder && renderedCards.has(event.id)) continue;
-        const card = renderedCards.get(event.id) || buildEventCard(event);
-        renderedCards.set(event.id, card);
-        list.append(card);
+      for (const [index, event] of visibleDesired.entries()) {
+        let card = renderedCards.get(event.id);
+        if (!card) {
+          card = buildEventCard(event);
+          renderedCards.set(event.id, card);
+        }
+        const atIndex = list.children[index];
+        if (!atIndex) list.append(card);
+        else if (atIndex !== card) list.insertBefore(card, atIndex);
       }
-      const remaining = desired.length - visibleDesired.length;
-      moreActions.hidden = remaining <= 0;
-      moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
-      renderCounts(desired.length);
+      updateMoreButton();
+      renderCounts(matching.length);
+      return visibleDesired;
     }
 
     function renderCounts(matchingCount) {
-      countValue.textContent = String(events.length);
       const noEvents = events.length === 0;
       const noMatches = matchingCount === 0;
       const filtered = hasActiveFilter();
@@ -9230,15 +9326,19 @@
 
     // Local records only: clearing a notification never touches the Weibo
     // relationship, the stored Snapshot, or reconciliation state.
-    function applyLocalWrite(result, failureText) {
+    function applyLocalWrite(result) {
       if (!result.ok) {
-        status.textContent =
-          result.failureKind === "STATE_LOCK_UNAVAILABLE"
-            ? "变化事件暂时无法安全保存，请稍后重试。"
-            : failureText;
+        if (result.failureKind === "UID_UNAVAILABLE") {
+          status.textContent = "无法确认仍是原登录账号。请重新打开粉丝变化。";
+        } else if (result.failureKind === "STATE_LOCK_UNAVAILABLE") {
+          status.textContent = "变化事件暂时无法安全保存，请稍后重试。";
+        } else {
+          status.textContent = "未能确认保存结果。请重新打开粉丝变化核对记录。";
+        }
         return false;
       }
-      events = result.state.events;
+      clearNode(clearAllPanel);
+      applyState(result.state);
       status.textContent = "";
       return true;
     }
@@ -9272,38 +9372,37 @@
       clearButton.addEventListener("click", async () => {
         clearButton.disabled = true;
         const result = await clearFollowerEvent(ownerUid, event.id);
+        if (!panelRoot?.contains(body)) return;
+        const restoreFocus = document.activeElement === document.body || item.contains(document.activeElement);
         clearButton.disabled = false;
-        if (!applyLocalWrite(result, "未能清除这条记录，本地数据未改变。")) {
+        if (!applyLocalWrite(result)) {
+          if (restoreFocus) clearButton.focus();
           return;
         }
         // Targeted reconciliation: surviving cards keep their nodes and the
         // reading position stays where it is.
         shownLimit = Math.max(FRIEND_NOTES_PAGE_SIZE, renderedCards.size);
-        syncList(true);
+        const visibleEvents = filterEventsAndSync();
+        if (restoreFocus) {
+          // Find the cleared event's place in the refreshed order. New events
+          // from another tab can shift the positions of all its neighbors.
+          const neighbor = visibleEvents.find(
+            (candidate) => compareFollowerEventsNewestFirst(candidate, event) > 0
+          ) || visibleEvents[visibleEvents.length - 1];
+          const target = neighbor ? renderedCards.get(neighbor.id).querySelector("a") : emptyNote;
+          target.focus();
+        }
       });
       actions.append(clearButton, createFriendNoteProfileLink(event.uid));
       if (notedUids !== null) {
         const noteButton = createElement(
           "button",
           hasOwn(notedUids, event.uid) ? "友人档案" : "写档案",
-          "wfr-button"
+          "wfr-button wfr-follower-event-note"
         );
         noteButton.type = "button";
         noteButton.addEventListener("click", () => {
-          const savedView = {
-            query: String(search.value || ""),
-            type: typeSelect.value,
-            shown: Math.max(FRIEND_NOTES_PAGE_SIZE, renderedCards.size),
-            scrollTop: Number(body.scrollTop) || 0,
-          };
-          showFriendNoteDetail(ownerUid, event.uid, null, () => {
-            const fresh = loadFollowerState(ownerUid);
-            renderFollowerEvents(
-              ownerUid,
-              fresh.ok ? fresh.state : { ...state, events },
-              savedView
-            );
-          });
+          showFriendNoteDetail(ownerUid, event.uid, null, captureReturnToFollowerEvents(event.id));
         });
         actions.append(noteButton);
       }
@@ -9312,7 +9411,8 @@
     }
 
     function exportFilteredFollowerEvents(format) {
-      const exported = currentDesiredEvents();
+      if (!canExportList(ownerUid, status)) return;
+      const exported = matching;
       const exportedAt = new Date();
       const isCsv = format === "csv";
       const extension = isCsv ? "csv" : "md";
@@ -9322,12 +9422,6 @@
         exportedAt,
         extension
       );
-      const savedView = {
-        query: String(search.value || ""),
-        type: typeSelect.value,
-        shown: Math.max(FRIEND_NOTES_PAGE_SIZE, renderedCards.size),
-        scrollTop: Number(body.scrollTop) || 0,
-      };
       deliverTableExport({
         panelTitle: "已请求浏览器下载粉丝变化",
         failureTitle: "导出粉丝变化",
@@ -9346,14 +9440,7 @@
           : buildFollowerEventExportMarkdown(ownerUid, exported, exportedAt),
         countLabel: "已导出事件数",
         count: exported.length,
-        onBack: () => {
-          const fresh = loadFollowerState(ownerUid);
-          renderFollowerEvents(
-            ownerUid,
-            fresh.ok ? fresh.state : { ...state, events },
-            savedView
-          );
-        },
+        onBack: captureReturnToFollowerEvents(),
       });
     }
 
@@ -9363,18 +9450,21 @@
     exportMdButton.addEventListener("click", () =>
       exportFilteredFollowerEvents("markdown")
     );
-    typeSelect.addEventListener("change", () => {
+    function resetFilteredList() {
       shownLimit = FRIEND_NOTES_PAGE_SIZE;
-      syncList(false);
-    });
-    search.addEventListener("input", () => {
-      shownLimit = FRIEND_NOTES_PAGE_SIZE;
-      syncList(false);
-    });
-    moreButton.addEventListener("click", () => {
+      filterEventsAndSync();
+    }
+    typeSelect.addEventListener("change", resetFilteredList);
+    search.addEventListener("input", resetFilteredList);
+    bindLoadMore(moreButton, list, () => {
       shownLimit += FRIEND_NOTES_PAGE_SIZE;
-      syncList(false);
-    });
+      for (const event of matching.slice(renderedCards.size, shownLimit)) {
+        const card = buildEventCard(event);
+        renderedCards.set(event.id, card);
+        list.append(card);
+      }
+      updateMoreButton();
+    }, "a");
 
     clearAllButton.addEventListener("click", () => {
       if (hasActiveFilter() || !events.length) return;
@@ -9396,7 +9486,10 @@
       const confirm = createElement("button", "确认清空", "wfr-button");
       cancel.type = "button";
       confirm.type = "button";
-      cancel.addEventListener("click", () => clearNode(clearAllPanel));
+      cancel.addEventListener("click", () => {
+        clearNode(clearAllPanel);
+        clearAllButton.focus();
+      });
       // The identities the user is actually confirming, captured while the
       // confirmation is shown. Only these are cleared.
       const confirmedIds = events.map((event) => event.id);
@@ -9405,34 +9498,40 @@
         cancel.disabled = true;
         confirm.disabled = true;
         const result = await clearFollowerEvents(ownerUid, confirmedIds);
-        clearNode(clearAllPanel);
-        if (!applyLocalWrite(result, "未能清空变化记录，本地数据未改变。")) {
-          return;
+        if (!panelRoot?.contains(body)) return;
+        const restoreFocus = confirmation.contains(document.activeElement) || document.activeElement === document.body;
+        if (applyLocalWrite(result)) resetFilteredList();
+        else clearNode(clearAllPanel);
+        if (restoreFocus) {
+          if (!clearAllButton.hidden) clearAllButton.focus();
+          else if (!emptyNote.hidden) emptyNote.focus();
+          else search.focus();
         }
-        shownLimit = FRIEND_NOTES_PAGE_SIZE;
-        syncList();
       });
       confirmActions.append(cancel, confirm);
       confirmation.append(confirmActions);
       clearAllPanel.append(confirmation);
+      cancel.focus();
     });
 
-    syncList();
+    applyState(state);
+    filterEventsAndSync();
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
+    if (typeof rawView.focusEventId === "string") {
+      const noteButton = renderedCards.get(rawView.focusEventId)?.querySelector(".wfr-follower-event-note");
+      (noteButton || (search.hidden ? emptyNote : search)).focus();
+    }
   }
 
-  function viewFollowerEvents() {
+  function viewFollowerEvents(viewState) {
     const owner = determineCurrentUid();
-    if (!owner.ok) {
-      showFollowerFailure(owner);
-      return;
-    }
-    const loaded = loadFollowerState(owner.uid);
+    const loaded = owner.ok ? loadFollowerState(owner.uid) : owner;
     if (!loaded.ok) {
-      showFollowerFailure(loaded);
+      const body = showPanel("读取粉丝变化失败", true);
+      appendFollowerFailureDetails(body, loaded);
       return;
     }
-    renderFollowerEvents(owner.uid, loaded.state);
+    renderFollowerEvents(owner.uid, loaded.state, viewState);
   }
 
   const FOLLOWER_HYGIENE_PAGE_SIZE = 50;
@@ -10026,8 +10125,7 @@
 
   // A local record of the accounts this Toolkit removed. Removal cannot be
   // undone, so this is the only place to look up afterwards who went and when.
-  // It lives in this browser, per account, outside the backup, and keeps the
-  // most recent entries only.
+  // Backup v4 includes the most recent entries stored for this account.
   const FOLLOWER_REMOVAL_LOG_PREFIX = "weiboToolkit.followerRemovalLog.v1.";
   const FOLLOWER_REMOVAL_LOG_LIMIT = 5000;
 
@@ -10190,7 +10288,7 @@
     body.append(
       createElement(
         "p",
-        "只记录通过 Toolkit 成功移除的粉丝，保存在当前浏览器，不进备份，最多保留最近 " +
+        "只记录通过 Toolkit 成功移除的粉丝，保存在当前浏览器，并随完整备份导出。最多保留最近 " +
           String(FOLLOWER_REMOVAL_LOG_LIMIT) +
           " 条。",
         "wfr-muted"
@@ -10208,21 +10306,16 @@
       return;
     }
     const actions = createElement("div", null, "wfr-actions");
-    const exportButton = createElement("button", "导出 CSV", "wfr-button");
+    const exportButton = createElement("button", null, "wfr-button");
     exportButton.type = "button";
     const exportStatus = createElement("p", "", "wfr-muted wfr-hygiene-preset-status");
     exportStatus.setAttribute("role", "status");
     exportStatus.setAttribute("aria-live", "polite");
     exportButton.addEventListener("click", () => {
-      // The list on this page belongs to the account it was opened for.
-      const current = determineCurrentUid();
-      if (!current.ok || current.uid !== owner.uid) {
-        exportStatus.textContent = "登录账号已变化，没有导出。请重新打开移除记录。";
-        return;
-      }
+      if (!canExportList(owner.uid, exportStatus)) return;
       try {
         downloadFile(
-          buildFollowerRemovalLogCsv(newestFirst),
+          buildFollowerRemovalLogCsv(matching),
           "weibo-toolkit-removed-followers-" + owner.uid + ".csv",
           "text/csv;charset=utf-8"
         );
@@ -10232,7 +10325,6 @@
       }
     });
     actions.append(exportButton);
-    body.append(actions, exportStatus);
 
     const search = createElement("input", null, "wfr-search");
     search.type = "search";
@@ -10247,7 +10339,7 @@
     const moreButton = createElement("button", "加载更多", "wfr-button");
     moreButton.type = "button";
     moreActions.append(moreButton);
-    body.append(search, summary, list, moreActions);
+    body.append(search, summary, actions, exportStatus, list, moreActions);
 
     const notesLoaded = loadFriendNotesState(owner.uid);
     const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
@@ -10302,6 +10394,11 @@
                 (entry.screenName || "").toLowerCase().includes(needle)
             );
       shown = 0;
+      exportStatus.textContent = "";
+      exportButton.disabled = matching.length === 0;
+      exportButton.textContent = needle === ""
+        ? `导出全部 ${matching.length} 条（CSV）`
+        : `导出匹配的 ${matching.length} 条（CSV）`;
       summary.textContent =
         needle === ""
           ? "共 " + String(newestFirst.length) + " 条移除记录"
@@ -10318,14 +10415,13 @@
       renderMore(initialLimit);
     }
     search.addEventListener("input", () => renderList());
-    moreButton.addEventListener("click", () => renderMore());
+    bindLoadMore(moreButton, list, renderMore, "a");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
   }
 
-  // Saved filter sets are a convenience preference of this browser, like the
-  // page options: per account, never part of a backup, and never trusted
-  // blindly. Every stored set goes through normalizeHygieneFilters again.
+  // Backup v4 covers saved filter sets per account. Every stored set goes
+  // through normalizeHygieneFilters again.
   const FOLLOWER_HYGIENE_PRESETS_PREFIX =
     "weiboToolkit.followerHygienePresets.v1.";
   const FOLLOWER_HYGIENE_PRESET_LIMIT = 8;
@@ -10866,6 +10962,7 @@
           if (typeof removalState.clearSingleConfirmation === "function") {
             removalState.clearSingleConfirmation(dismissThisConfirmation);
           }
+          removeButton.focus();
         });
         confirmButton.addEventListener("click", async () => {
           cancelButton.disabled = true;
@@ -10879,6 +10976,7 @@
         confirmationActions.append(cancelButton, confirmButton);
         confirmation.append(confirmationActions);
         item.append(confirmation);
+        cancelButton.focus();
       });
       actions.append(removeButton);
       item.append(status);
@@ -11313,6 +11411,8 @@
     body.append(filterBar);
 
     const controls = createElement("div", null, "wfr-hygiene-controls");
+    controls.id = "wfr-hygiene-filters";
+    filterToggle.setAttribute("aria-controls", controls.id);
     const presetGroup = createElement("div", null, "wfr-hygiene-group");
     presetGroup.append(
       createElement("span", "筛选方案", "wfr-hygiene-group-label")
@@ -11498,6 +11598,7 @@
     resetFiltersButton.type = "button";
     const collapseButton = createElement("button", "收起筛选", "wfr-button");
     collapseButton.type = "button";
+    collapseButton.setAttribute("aria-controls", controls.id);
     collapseActions.append(resetFiltersButton, collapseButton);
     controls.append(collapseActions);
     body.append(controls);
@@ -11564,6 +11665,7 @@
     const batchProgressNode = createElement("span", "", "wfr-selection-count");
     batchProgressNode.setAttribute("role", "status");
     batchProgressNode.setAttribute("aria-live", "polite");
+    batchProgressNode.setAttribute("tabindex", "-1");
     const stopBatchButton = createElement(
       "button",
       "停止后续操作",
@@ -11673,6 +11775,8 @@
         filters.activeCount === 0 ? "设置筛选" : "修改筛选";
       filterToggle.hidden = filtersExpanded;
       controls.hidden = !filtersExpanded;
+      filterToggle.setAttribute("aria-expanded", String(filtersExpanded));
+      collapseButton.setAttribute("aria-expanded", String(filtersExpanded));
     }
 
     function renderPaginationState() {
@@ -11722,8 +11826,9 @@
       clearSelectionButton.disabled = selectedUids.size === 0 || busy || batchActive;
       batchRemoveButton.disabled = selectedUids.size === 0 || busy;
       if (batchActive) {
-        batchProgressNode.textContent =
-          batchStatus.current > 0
+        batchProgressNode.textContent = batchStatus.stopRequested
+          ? "正在等待当前操作完成…"
+          : batchStatus.current > 0
             ? "正在移除：" +
               String(batchStatus.current) +
               " / " +
@@ -11732,6 +11837,9 @@
         stopBatchButton.textContent = batchStatus.stopRequested
           ? "正在停止…"
           : "停止后续操作";
+        if (batchStatus.stopRequested && document.activeElement === stopBatchButton) {
+          batchProgressNode.focus();
+        }
         stopBatchButton.disabled = batchStatus.stopRequested;
         selectionMessageNode.textContent = batchStatus.stalled
           ? "当前操作超过 " +
@@ -12013,15 +12121,9 @@
           "h3",
           "确认移除这 " + String(records.length) + " 个粉丝？"
         ),
-        createElement("p", "这会修改真实的微博关系。", "wfr-muted"),
         createElement(
           "p",
           "移除后，这些账号将不再是你的粉丝。",
-          "wfr-muted"
-        ),
-        createElement(
-          "p",
-          "Weibo Toolkit 无法自动恢复这些操作。",
           "wfr-muted"
         ),
         createElement(
@@ -12038,6 +12140,8 @@
       // Every selected account stays inspectable, but the list scrolls inside the
       // confirmation so the cancel/confirm controls stay on screen however many.
       const names = createElement("ul", null, "wfr-confirm-list");
+      names.setAttribute("tabindex", "0");
+      names.setAttribute("aria-label", "待移除的粉丝");
       for (const record of records) {
         const reason = protectedReasons.get(record.uid);
         names.append(
@@ -12047,7 +12151,9 @@
           )
         );
       }
-      confirmation.append(names);
+      const warning = createElement("p", "将修改真实微博关系，无法自动恢复。", "wfr-error");
+      warning.id = "wfr-batch-removal-warning";
+      confirmation.append(names, warning);
       const actions = createElement("div", null, "wfr-actions");
       const cancel = createElement("button", "取消", "wfr-button");
       const confirm = createElement(
@@ -12057,10 +12163,20 @@
       );
       cancel.type = "button";
       confirm.type = "button";
+      confirm.setAttribute("aria-describedby", warning.id);
       cancel.addEventListener("click", () => {
         if (batchConfirmation !== confirmation) return;
         invalidateBatchConfirmation();
         renderSelectionToolbar();
+        // A filter change or a scan that started while the confirmation was open
+        // can hide the toolbar or disable the button, and focusing either is a
+        // no-op that drops focus to the body. The filter toggle and its collapse
+        // button are always exactly one of them visible.
+        if (!batchRemoveButton.disabled && !selectionToolbar.hidden) {
+          batchRemoveButton.focus();
+        } else {
+          (filtersExpanded ? collapseButton : filterToggle).focus();
+        }
       });
       confirm.addEventListener("click", async () => {
         if (
@@ -12116,6 +12232,7 @@
       if (typeof batchPanel.scrollIntoView === "function") {
         batchPanel.scrollIntoView({ block: "nearest" });
       }
+      cancel.focus();
     }
 
     // A removal request has no deadline on purpose: aborting it would not say
@@ -12159,6 +12276,7 @@
         renderPaginationState();
         renderBatchPanel();
         refreshVisibleCards();
+        stopBatchButton.focus();
         const batchPromise = startFollowerRemovalBatch(records, owner.uid, {
           isStopRequested: () => batchStopRequested,
           onProgress(progress) {
@@ -12209,9 +12327,15 @@
       }
       // Redraw from the first page: the accounts just removed drop out of the
       // list and the next candidates move up, ready for another batch.
+      const focusWasInBatchControls = batchControls.contains(document.activeElement);
       currentPage = 1;
       renderResults(false);
       renderBatchPanel();
+      if (focusWasInBatchControls) {
+        const result = batchPanel.children[0];
+        result.setAttribute("tabindex", "-1");
+        result.focus();
+      }
     }
 
     function renderResults(resetPage) {
@@ -12343,6 +12467,7 @@
     filterToggle.addEventListener("click", () => {
       filtersExpanded = true;
       renderFilterBar(normalizeHygieneFilters(readFilters()));
+      (presetSelect.disabled ? collapseButton : presetSelect).focus();
     });
     resetFiltersButton.addEventListener("click", () => {
       if (batchStatus && batchStatus.active) return;
@@ -12356,6 +12481,7 @@
     collapseButton.addEventListener("click", () => {
       filtersExpanded = false;
       renderFilterBar(normalizeHygieneFilters(readFilters()));
+      filterToggle.focus();
     });
 
     renderPresetOptions("");
@@ -12635,7 +12761,7 @@
   function sortEventsNewestFirst(events) {
     return [...events].sort(
       (a, b) =>
-        b.detectedAt.localeCompare(a.detectedAt) || b.id.localeCompare(a.id)
+        Date.parse(b.detectedAt) - Date.parse(a.detectedAt) || b.id.localeCompare(a.id)
     );
   }
 
@@ -12645,6 +12771,14 @@
     return sortEventsNewestFirst(
       events.filter((event) => event.subjectUid === subjectUid)
     );
+  }
+
+  function countEventsBySubject(events) {
+    const counts = new Map();
+    for (const event of events) {
+      counts.set(event.subjectUid, (counts.get(event.subjectUid) || 0) + 1);
+    }
+    return counts;
   }
 
   function bestDisplayName(state, subjectUid) {
@@ -12762,7 +12896,8 @@
       scrollTop: Number(body.scrollTop) || 0,
     });
 
-    async function markReadAndRefresh(ids) {
+    async function markReadAndRefresh(ids, subjectUid) {
+      const index = subjectUid ? groupList.findIndex((group) => group[0].subjectUid === subjectUid) : -1;
       const saved = await persistEventsReadByIds(ownerUid, ids);
       if (!panelRoot?.contains(body)) {
         if (saved.ok) refreshUnreadBadge();
@@ -12772,7 +12907,12 @@
         showFailure("标记失败", saved, captureReturnToEvents());
         return;
       }
-      renderEvents(ownerUid, saved.state, "已标为已读。", captureSavedView());
+      const savedView = captureSavedView();
+      if (index >= 0) {
+        savedView.focusSubjectUid = subjectUid;
+        savedView.focusIndex = index;
+      }
+      renderEvents(ownerUid, saved.state, "已标为已读。", savedView);
     }
 
     const search = createElement("input", null, "wfr-search");
@@ -12823,16 +12963,18 @@
     const exportButtons = [["csv", "CSV"], ["markdown", "Markdown"]].map(([format, label]) => {
       const button = createElement("button", null, "wfr-button");
       button.type = "button";
-      button.addEventListener("click", () =>
-        exportEvents(ownerUid, matching, format, captureReturnToEvents())
-      );
+      button.addEventListener("click", () => {
+        if (!canExportList(ownerUid, summary)) return;
+        exportEvents(ownerUid, matching, format, captureReturnToEvents());
+      });
       actions.append(button);
       return { button, label };
     });
     body.append(summary, actions, createElement("p", "恢复数据请使用 JSON 备份。", "wfr-muted"), list, moreActions);
 
     const newestFirst = sortEventsNewestFirst(state.events);
-    const totalAccounts = new Set(newestFirst.map((event) => event.subjectUid)).size;
+    const historyCounts = countEventsBySubject(newestFirst);
+    const totalAccounts = historyCounts.size;
     // Read once per render of the page; the cards only need to know whether a
     // note exists. Unreadable notes simply mean no shortcut is offered.
     const notesLoaded = loadFriendNotesState(ownerUid);
@@ -12858,6 +13000,7 @@
             ownerUid,
             state,
             group,
+            historyCounts.get(group[0].subjectUid),
             notedUids,
             captureReturnToEvents,
             markReadAndRefresh
@@ -12867,7 +13010,7 @@
       shown += next.length;
       const remaining = groupList.length - shown;
       moreActions.hidden = remaining <= 0;
-      moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
+      moreButton.textContent = `加载更多（还有 ${remaining} 个账号）`;
     }
 
     function renderList(initialLimit = FRIEND_NOTES_PAGE_SIZE) {
@@ -12926,9 +13069,17 @@
     search.addEventListener("input", () => renderList());
     typeSelect.addEventListener("change", () => renderList());
     unreadInput.addEventListener("change", () => renderList());
-    moreButton.addEventListener("click", () => renderMore());
+    bindLoadMore(moreButton, list, renderMore, "button");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
+    if (rawView.focusSubjectUid) {
+      // With unread-only enabled the card can disappear. Continue with the
+      // next account at that position, or the last one on the page.
+      const same = groupList.findIndex((group) => group[0].subjectUid === rawView.focusSubjectUid);
+      const index = same >= 0 && same < shown ? same : Math.min(rawView.focusIndex, shown - 1);
+      const target = shown ? list.children[index] : list;
+      target.querySelector("button").focus();
+    }
   }
 
   // group: the matching events of one account, newest first.
@@ -12936,6 +13087,7 @@
     ownerUid,
     state,
     group,
+    historyCount,
     notedUids,
     captureReturn,
     onMarkRead
@@ -12975,13 +13127,12 @@
       readButton.type = "button";
       readButton.addEventListener("click", async () => {
         readButton.disabled = true;
-        await onMarkRead(unreadIds);
+        await onMarkRead(unreadIds, event.subjectUid);
       });
       actions.append(readButton);
     }
     // The whole stored history of the account, not just what the search
     // matched: that is what the timeline behind the button shows.
-    const historyCount = eventsForSubject(state.events, event.subjectUid).length;
     if (historyCount > 1) {
       const moreButton = createElement(
         "button",
@@ -13067,6 +13218,10 @@
       readButton.addEventListener("click", async () => {
         readButton.disabled = true;
         const saved = await persistEventsReadByIds(ownerUid, new Set([event.id]));
+        if (!panelRoot?.contains(body)) {
+          if (saved.ok) refreshUnreadBadge();
+          return;
+        }
         if (!saved.ok) {
           showFailure("标记失败", saved);
           return;
@@ -14454,7 +14609,7 @@
     const mountUidLookupControl = (triggerActions) => {
       const triggerButton = createFriendNoteButton("按 UID 新建/查看档案");
       triggerActions.append(triggerButton);
-      const box = createElement("div");
+      const box = createElement("div", null, "wfr-uid-lookup");
       box.hidden = true;
       let input = null;
       let errorNode = null;
@@ -14464,12 +14619,15 @@
         triggerButton.hidden = false;
         input = null;
         errorNode = null;
+        triggerButton.focus();
       };
       const submit = () => {
         if (!input) return;
         const uid = normalizeStableUid(input.value);
         if (uid === null) {
           errorNode.textContent = "请输入有效的纯数字 UID（不能以 0 开头）。";
+          input.setAttribute("aria-invalid", "true");
+          input.focus();
           return;
         }
         openSubjectFromManager(uid);
@@ -14480,15 +14638,24 @@
         box.hidden = false;
         input = createElement("input", null, "wfr-hygiene-input");
         input.type = "text";
+        input.inputMode = "numeric";
         input.placeholder = "输入纯数字 UID，例如 123456789";
         input.setAttribute("aria-label", "按 UID 打开友人档案");
+        input.setAttribute("aria-describedby", "wfr-uid-lookup-error");
+        input.addEventListener("input", () => {
+          if (!errorNode.textContent) return;
+          errorNode.textContent = "";
+          input.setAttribute("aria-invalid", "false");
+        });
         input.addEventListener("keydown", (event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isFriendNoteImeKeyEvent(event)) {
             event.preventDefault();
             submit();
           }
         });
         errorNode = createElement("p", "", "wfr-error");
+        errorNode.id = "wfr-uid-lookup-error";
+        errorNode.setAttribute("role", "status");
         const actions = createElement("div", null, "wfr-actions");
         const openButton = createFriendNoteButton("打开档案", "wfr-button wfr-primary");
         const cancelButton = createFriendNoteButton("取消");
@@ -14496,6 +14663,7 @@
         cancelButton.addEventListener("click", closeBox);
         actions.append(openButton, cancelButton);
         box.append(input, errorNode, actions);
+        input.focus();
       });
       return box;
     };
@@ -14659,6 +14827,7 @@
     }
 
     function exportFilteredNotes(format) {
+      if (!canExportList(ownerUid, summary)) return;
       const exportedAt = new Date();
       const isCsv = format === "csv";
       const extension = isCsv ? "csv" : "md";
@@ -14712,7 +14881,7 @@
       view.scrollTop = 0;
       renderList();
     });
-    moreButton.addEventListener("click", () => renderMore());
+    bindLoadMore(moreButton, list, renderMore, "button");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
   }
@@ -16485,11 +16654,12 @@
         reason: "INVALID_EXPORTED_AT",
       };
     }
-    if (!isValidStoredState(backup.state, backup.ownerUid)) {
+    const radarError = radarStateError(backup.state, backup.ownerUid);
+    if (radarError) {
       return {
         ok: false,
         failureKind: "BACKUP_RESTORE_ERROR",
-        reason: "INVALID_STATE",
+        reason: radarError,
       };
     }
     // v1 predates follower backup coverage: it says nothing about follower state,
@@ -16504,14 +16674,14 @@
           reason: "MISSING_FOLLOWER_STATE",
         };
       }
-      if (
-        backup.followerState !== null &&
-        !isValidFollowerStoredState(backup.followerState, backup.ownerUid)
-      ) {
+      const followerError = backup.followerState === null
+        ? null
+        : followerStateError(backup.followerState, backup.ownerUid);
+      if (followerError) {
         return {
           ok: false,
           failureKind: "BACKUP_RESTORE_ERROR",
-          reason: "INVALID_FOLLOWER_STATE",
+          reason: followerError,
         };
       }
       followerCovered = true;
@@ -17337,6 +17507,12 @@
     const initial = await withFriendRadarStateLock(
       validated.ownerUid,
       async () => {
+        // The account can change while waiting for the first write lock.
+        // Once writes start, finish or roll back the same owner's transaction.
+        const lockedOwner = determineCurrentUid();
+        if (!lockedOwner.ok || lockedOwner.uid !== validated.ownerUid) {
+          return { ok: false, failureKind: "BACKUP_RESTORE_ERROR", reason: "OWNER_UID_MISMATCH" };
+        }
         const fresh = currentFriendRadarRestoreToken(validated.ownerUid);
         if (!fresh.ok) return fresh;
         if (fresh.raw !== expectedCurrentRaw) {
@@ -18089,6 +18265,14 @@
     addLine(body, nativeSave ? "文件名" : "建议文件名", saveResult.filename);
   }
 
+  // Each list holds a local snapshot for the account that opened it.
+  function canExportList(ownerUid, status) {
+    const current = determineCurrentUid();
+    if (current.ok && current.uid === ownerUid) return true;
+    status.textContent = "无法确认仍是原登录账号，没有导出。请重新打开列表。";
+    return false;
+  }
+
   function deliverTableExport({
     panelTitle = "已请求浏览器下载导出文件",
     failureTitle,
@@ -18303,6 +18487,7 @@
 
     if (overview.current !== null && loaded.state.latestSnapshot !== null) {
       const records = loaded.state.latestSnapshot.records;
+      const historyCounts = countEventsBySubject(loaded.state.events);
       const notesLoaded = loadFriendNotesState(ownerUid);
       const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
 
@@ -18387,10 +18572,7 @@
         }
         const actions = createElement("div", null, "wfr-actions");
         actions.append(createFriendNoteProfileLink(record.uid));
-        const eventCount = eventsForSubject(
-          loaded.state.events,
-          record.uid
-        ).length;
+        const eventCount = historyCounts.get(record.uid) || 0;
         if (eventCount > 0) {
           const timelineButton = createElement(
             "button",
@@ -18425,7 +18607,7 @@
         shown += next.length;
         const remaining = matching.length - shown;
         moreActions.hidden = remaining <= 0;
-        moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
+        moreButton.textContent = `加载更多（还有 ${remaining} 个账号）`;
       }
 
       function renderList(
@@ -18456,6 +18638,7 @@
       }
 
       function exportFilteredOverview(format) {
+        if (!canExportList(ownerUid, summary)) return;
         const exportedAt = new Date();
         const isCsv = format === "csv";
         const extension = isCsv ? "csv" : "md";
@@ -18517,7 +18700,7 @@
         view.scrollTop = 0;
         renderList();
       });
-      moreButton.addEventListener("click", () => renderMore());
+      bindLoadMore(moreButton, list, renderMore, "a");
       renderList(view.shown, view.scrollTop);
     }
   }
@@ -19871,7 +20054,7 @@
       }
       void updateFollowersNow();
     });
-    followerEventsButton.addEventListener("click", viewFollowerEvents);
+    followerEventsButton.addEventListener("click", () => viewFollowerEvents());
     followerHygieneButton.addEventListener("click", showFollowerHygiene);
     followerActions.append(
       followerUpdateButton,
@@ -20008,12 +20191,15 @@
         .wfr-root.wfr-theme-system { ${DARK_THEME_TOKENS} }
       }
       .wfr-overlay { position: fixed; inset: 0; z-index: 2147483647; display: grid; place-items: center; background: var(--wfr-overlay-bg); padding: 32px; overflow: auto; box-sizing: border-box; }
-      .wfr-panel { display: flex; flex-direction: column; width: 100%; max-width: 840px; max-height: calc(100vh - 64px); min-width: 0; margin: 0 auto; overflow: hidden; border: 1px solid var(--wfr-border); background: var(--wfr-panel-bg); color: var(--wfr-panel-text); border-radius: var(--wfr-radius-l); box-shadow: var(--wfr-panel-shadow); font: 14px/1.6 var(--wfr-sans); }
+      .wfr-panel { display: flex; flex-direction: column; box-sizing: border-box; width: 100%; max-width: 840px; max-height: calc(100vh - 64px); min-width: 0; margin: 0 auto; overflow: hidden; border: 1px solid var(--wfr-border); background: var(--wfr-panel-bg); color: var(--wfr-panel-text); border-radius: var(--wfr-radius-l); box-shadow: var(--wfr-panel-shadow); font: 14px/1.6 var(--wfr-sans); }
       .wfr-panel:focus { outline: none; }
       .wfr-panel-fixed { align-self: start; min-height: min(640px, calc(100vh - 64px)); }
-      .wfr-header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--wfr-border); background: var(--wfr-panel-bg); }
-      .wfr-header h2 { min-width: 0; margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; }
-      .wfr-header > .wfr-button { flex: 0 0 auto; }
+      .wfr-header { flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--wfr-border); background: var(--wfr-panel-bg); }
+      .wfr-header-with-back { grid-template-columns: 5em minmax(0, 1fr) 5em; }
+      .wfr-header h2 { min-width: 0; max-height: 25vh; overflow: auto; margin: 0; font-size: 16px; font-weight: 600; line-height: 1.45; letter-spacing: -.02em; overflow-wrap: anywhere; }
+      .wfr-header-with-back h2 { text-align: center; }
+      .wfr-header > .wfr-button:first-child { justify-self: start; }
+      .wfr-header > .wfr-button:last-child { justify-self: end; }
       .wfr-body { flex: 1 1 auto; min-height: 0; padding: 24px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--wfr-control-border) transparent; }
       .wfr-row { margin: 8px 0; overflow-wrap: anywhere; }
       label.wfr-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -20023,7 +20209,7 @@
       .wfr-kv > strong { flex: 0 0 auto; color: var(--wfr-muted); font-weight: 400; }
       .wfr-kv > .wfr-value { min-width: 0; text-align: right; }
       .wfr-event .wfr-kv-group, .wfr-home-module .wfr-kv-group { margin: 0; padding: 0; border: 0; background: transparent; }
-      .wfr-event .wfr-kv { display: grid; grid-template-columns: 3.4em minmax(0, 1fr); gap: 10px; margin: 3px 0; padding: 0; border-top: 0; }
+      .wfr-event .wfr-kv { display: grid; grid-template-columns: 4.5em minmax(0, 1fr); gap: 10px; margin: 3px 0; padding: 0; border-top: 0; }
       .wfr-event .wfr-kv > .wfr-value { text-align: left; }
       .wfr-body > .wfr-kv-group { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(185px, 100%), 1fr)); gap: 8px; padding: 0; border: 0; background: transparent; }
       .wfr-body > .wfr-kv-group > .wfr-kv { flex-direction: column; align-items: flex-start; justify-content: space-between; gap: 4px; padding: 11px 14px 12px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); background: var(--wfr-card-bg); }
@@ -20039,9 +20225,11 @@
       .wfr-empty { margin: 14px 0; padding: 38px 16px; border: 1px dashed var(--wfr-control-border); border-radius: var(--wfr-radius-m); text-align: center; }
       .wfr-value { font-variant-numeric: tabular-nums; }
       .wfr-button { appearance: none; box-sizing: border-box; border: 1px solid var(--wfr-control-border); border-radius: var(--wfr-radius-m); background: var(--wfr-button-bg); color: var(--wfr-button-text); padding: 7px 12px; font: inherit; font-size: 13px; font-weight: 500; line-height: 1.45; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease; }
+      .wfr-button:not([hidden]) { display: inline-flex; align-items: center; justify-content: center; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
       .wfr-button:hover:enabled { background: var(--wfr-button-hover); border-color: var(--wfr-muted); }
       .wfr-root :is(button, input, select, textarea, a, summary):focus-visible { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
       .wfr-root :is(.wfr-search, .wfr-select, .wfr-hygiene-input, .wfr-note-textarea, .wfr-note-tag-input):focus-visible { outline: none; border-color: var(--wfr-accent); box-shadow: 0 0 0 1px var(--wfr-accent); }
+      .wfr-root .wfr-empty:focus-visible { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
       .wfr-button:disabled { opacity: .55; cursor: default; }
       .wfr-primary { margin: 10px 0 14px; background: var(--wfr-primary-bg); border-color: var(--wfr-primary-bg); color: var(--wfr-primary-text); }
       .wfr-primary:hover:enabled { background: var(--wfr-primary-hover); border-color: var(--wfr-primary-hover); }
@@ -20069,7 +20257,7 @@
       .wfr-browse-tab:focus-visible { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
       .wfr-browse-panel { padding-top: 2px; }
       .wfr-browse-panel[hidden] { display: none; }
-      .wfr-setting-label { margin: 16px 0 5px; font-weight: 500; }
+      label.wfr-setting-label { display: grid; grid-template-columns: 15px minmax(0, 1fr); margin-block: 16px 5px; font-weight: 500; }
       .wfr-setting-description { margin: 0 0 16px; padding-left: 23px; font-size: 13px; line-height: 1.65; }
       .wfr-setting-feedback { margin: 0 0 4px; padding-left: 23px; font-size: 13px; line-height: 1.5; }
       .wfr-setting-feedback:empty, .wfr-setting-description:empty { display: none; }
@@ -20092,7 +20280,7 @@
       .wfr-event { min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); padding: 14px 16px; background: var(--wfr-card-bg); transition: border-color 120ms ease; }
       .wfr-event:hover { border-color: var(--wfr-control-border); }
       .wfr-event h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
-      .wfr-event-unread { border-left: 3px solid var(--wfr-accent); }
+      .wfr-event-unread { border-left-color: var(--wfr-accent); box-shadow: inset 2px 0 var(--wfr-accent); }
       .wfr-event-unread > h3::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 7px; border-radius: 999px; background: var(--wfr-accent); vertical-align: middle; }
       .wfr-root input[type="checkbox"], .wfr-root input[type="radio"] { flex: 0 0 auto; accent-color: var(--wfr-accent); width: 15px; height: 15px; margin: 0; }
       .wfr-hygiene-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 12px 16px; margin-top: 12px; padding: 16px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); background: var(--wfr-card-bg); }
@@ -20137,7 +20325,7 @@
       .wfr-selection-bar .wfr-muted:empty { display: none; }
       .wfr-selection-row .wfr-button:first-child + .wfr-selection-count { margin-right: auto; }
       .wfr-confirm-list { max-height: 190px; overflow-y: auto; margin: 6px 0 10px; padding: 6px 8px 6px 26px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); }
-      .wfr-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+      .wfr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
       .wfr-actions[hidden] { display: none; }
       .wfr-scan-details { margin: 12px 0; }
       .wfr-scan-details > summary { width: fit-content; color: var(--wfr-muted); cursor: pointer; }
@@ -20215,7 +20403,9 @@
       .wfr-note-status:empty { display: none; }
       .wfr-note-conflict { margin: 4px 0 8px; padding: 8px 10px; border: 1px solid var(--wfr-error); border-radius: var(--wfr-radius-m); }
       .wfr-note-conflict p { margin: 3px 0; }
-      .wfr-note-link { display: inline-block; text-decoration: none; }
+      .wfr-note-link { text-decoration: none; }
+      .wfr-uid-lookup { margin-top: 10px; }
+      .wfr-uid-lookup .wfr-error { margin: 4px 0 0; }
       .wfr-note-link:hover { background: var(--wfr-button-hover); border-color: var(--wfr-muted); }
       .wfr-actions[hidden] { display: none; }
       .wfr-profile-notes { box-sizing: border-box; margin: 0 0 8px; padding: 12px 16px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); background: var(--wfr-panel-bg); color: var(--wfr-panel-text); font: 14px/1.55 var(--wfr-sans); font-weight: 400; overflow-wrap: anywhere; }
@@ -20274,16 +20464,17 @@
         .wfr-body { padding: 18px; }
         .wfr-home-grid { grid-template-columns: minmax(0, 1fr); }
         .wfr-home-module { padding: 16px; }
-        .wfr-home-all-update > .wfr-actions { max-width: 8em; }
       }
       .wfr-selection-bar-running .wfr-muted { max-height: 4.8em; overflow-y: auto; }
       @media (max-width: 360px), (max-height: 520px) {
         .wfr-selection-bar:not(.wfr-selection-bar-running) { position: static; }
       }
-      @media (max-width: 360px) {
-        .wfr-header { flex-wrap: wrap; }
-        .wfr-header > .wfr-button:last-child { margin-left: auto; }
-        .wfr-header h2 { order: 3; flex: 1 0 100%; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+      @media (max-width: 480px) {
+        .wfr-header-with-back { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; }
+        .wfr-header-with-back h2 { grid-column: 1 / -1; grid-row: 2; text-align: start; }
+        .wfr-home-all-update { grid-template-columns: minmax(0, 1fr); }
+        .wfr-home-all-update > .wfr-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; padding-top: 8px; }
+        .wfr-body > .wfr-kv-group { grid-template-columns: repeat(auto-fill, minmax(min(140px, 100%), 1fr)); }
       }
       @media (prefers-reduced-motion: reduce) {
         .wfr-button, .wfr-toolkit-launcher, .wfr-usage-corner, .wfr-event, .wfr-home-module { transition: none; }

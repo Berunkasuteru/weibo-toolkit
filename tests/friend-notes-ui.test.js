@@ -27,6 +27,7 @@ const NAMES = [
   "showToolkitHome",
   "renderEvents",
   "renderFollowerEvents",
+  "showFollowerRemovalLog",
   "showRelationshipOverview",
   // Startup is skipped by the test loader, so the preference object that
   // startup would have loaded is injected here.
@@ -421,15 +422,25 @@ async function manager() {
     dom.document.body.textContent.includes("还没有友人档案") && cards().length === 0,
     "the empty state explains how to add the first profile"
   );
-  await findButton(dom.document.body, "按 UID 新建/查看档案").click();
+  const lookup = findButton(dom.document.body, "按 UID 新建/查看档案");
+  await lookup.click();
   const emptyUidInput = findAll(dom.document.body, (node) => node.tagName === "INPUT")[0];
+  assert(dom.document.activeElement === emptyUidInput, "the UID disclosure focuses its field");
+  emptyUidInput.value = LAN;
+  await emptyUidInput.dispatch("keydown", { key: "Enter", keyCode: 229 });
+  assert(dom.document.body.contains(emptyUidInput), "confirming an IME candidate does not submit a UID");
   emptyUidInput.value = "00123";
   await findButton(dom.document.body, "打开档案").click();
   assert(
     dom.document.body.textContent.includes("请输入有效的纯数字 UID"),
     "invalid UID is rejected before opening detail view"
   );
-  emptyUidInput.value = LAN;
+  assert(dom.document.activeElement === emptyUidInput && emptyUidInput.getAttribute("aria-invalid") === "true",
+    "invalid UID feedback returns focus to the invalid field");
+  await findButton(dom.document.body, "取消").click();
+  assert(dom.document.activeElement === lookup, "cancelling UID lookup returns focus to its trigger");
+  await lookup.click();
+  findAll(dom.document.body, (node) => node.tagName === "INPUT")[0].value = LAN;
   await findButton(dom.document.body, "打开档案").click();
   assert(
     dom.document.body.textContent.includes(`${LAN} · 友人档案`),
@@ -459,6 +470,7 @@ async function manager() {
   assert(cards().length === 40, "load more appends the next page");
   await findAll(dom.document.body, (node) => node.tagName === "BUTTON" && node.textContent.startsWith("加载更多"))[0].click();
   assert(cards().length === 45, "the last page completes the list");
+  assert(cards()[40].contains(dom.document.activeElement), "loading the last page focuses the first newly shown profile");
 
   const search = findAll(dom.document.body, (node) => node.tagName === "INPUT")[0];
   search.value = "第 7 位";
@@ -808,7 +820,11 @@ async function listsRestorePositionAfterChildViews() {
     }))),
   };
   browser.storage.set(radarKey(OWNER), JSON.stringify(state));
-  const tab = openTab(browser, NAMES, {
+  const tab = openTab(browser, [
+    ...NAMES,
+    "observeFollowerEventComparisons: (observe) => { const compare = compareFollowerEventsNewestFirst; compareFollowerEventsNewestFirst = (left, right) => { observe(); return compare(left, right); }; }",
+    "observeFollowerFilters: (observe) => { const match = matchesFollowerEventQuery; matchesFollowerEventQuery = (...args) => { observe(); return match(...args); }; }",
+  ], {
     ownerUid: OWNER,
     context: { document: dom.document, MutationObserver: dom.MutationObserver },
   });
@@ -837,6 +853,55 @@ async function listsRestorePositionAfterChildViews() {
         "the overview relationship filter survives the round trip");
     }
   }
+
+  const followerState = {
+    schemaVersion: 1, ownerUid: OWNER, latestSnapshot: null,
+    events: records.map((record) => ({
+      id: `fe-${record.uid}`, type: "VISIBLE_FOLLOWER_ADDED", observedAt: T,
+      uid: record.uid, displayName: record.screenName,
+    })),
+  };
+  browser.storage.set(followerKey(OWNER), JSON.stringify(followerState));
+  let comparisons = 0;
+  let filterCalls = 0;
+  tab.product.observeFollowerEventComparisons(() => { comparisons += 1; });
+  tab.product.observeFollowerFilters(() => { filterCalls += 1; });
+  tab.product.renderFollowerEvents(OWNER, followerState);
+  const initialComparisons = comparisons;
+  const search = dom.document.querySelector(".wfr-search");
+  search.value = "账号";
+  await search.dispatch("input");
+  const type = dom.document.querySelector("select");
+  type.value = "VISIBLE_FOLLOWER_ADDED";
+  await type.dispatch("change");
+  const beforePaging = filterCalls;
+  await findButton(dom.document.body, "加载更多（还有 25 条）").click();
+  assert(beforePaging > 0 && filterCalls === beforePaging, "paging reuses the filtered follower events");
+  assert(initialComparisons > 0 && comparisons === initialComparisons,
+    "searching, filtering and paging reuse the initial follower event order");
+
+  const body = dom.document.querySelector(".wfr-body");
+  body.scrollTop = 700;
+  const source = body.querySelectorAll("article")[25];
+  const sourceLink = source.querySelector("a").href;
+  await findButton(source, "写档案").click();
+  await findButton(dom.document.body, "← 返回").click();
+  const restored = dom.document.querySelector(".wfr-body");
+  const restoredCards = restored.querySelectorAll("article");
+  const restoredSource = restoredCards.find((card) => card.querySelector("a").href === sourceLink);
+  assert(
+    restoredCards.length === 40 && restored.scrollTop === 700 &&
+      restored.querySelector(".wfr-search").value === "账号" &&
+      restored.querySelector("select").value === "VISIBLE_FOLLOWER_ADDED" &&
+      dom.document.activeElement === findButton(restoredSource, "写档案"),
+    "returning from a follower note restores the list and focuses the originating card action"
+  );
+
+  await findButton(restoredSource, "写档案").click();
+  browser.storage.set(followerKey(OWNER), JSON.stringify({ ...followerState, events: [] }));
+  await findButton(dom.document.body, "← 返回").click();
+  assert(dom.document.activeElement === dom.document.querySelector(".wfr-empty"),
+    "if another tab clears the list while a note is open, Back focuses the empty state");
   assert(browser.fetchCalls === 0, "restoring a local list sends no requests");
 }
 
@@ -977,6 +1042,8 @@ async function listViewsShowNotesFilterReadAndExport() {
       persistedRadar.events.find((e) => e.id === "ev-name").read === false,
     "single-card mark-read persists only that event under lock"
   );
+  assert(dom.document.activeElement === findButton(dom.document.body.querySelector("article"), "详情"),
+    "marking an account as read keeps focus on that account's details");
   // Filter by unreadOnly + type: ev-lost is read now, so unreadOnly shows only ev-name; switching type to FOLLOW_ME_LOST clears list.
   const evSearchAfter = findAll(dom.document.body, (node) => node.tagName === "INPUT")[0];
   const unreadCheckbox = findAll(dom.document.body, (node) => node.tagName === "INPUT" && node.type === "checkbox")[0];
@@ -1028,6 +1095,77 @@ async function listViewsShowNotesFilterReadAndExport() {
       downloads[0].content.includes("阿岚Lan") &&
       !downloads[0].content.includes("路人乙"),
     "follower CSV export exports only currently filtered events"
+  );
+
+  // A concurrent snapshot adds a newer event while a single local record is being cleared.
+  tab.product.renderFollowerEvents(OWNER, followerState);
+  const originalCards = dom.document.body.querySelectorAll("article");
+  await findButton(dom.document.body, "清空全部 2 条本地记录").click();
+  const staleClear = findButton(dom.document.body, "确认清空");
+  const newerEvent = { ...followerState.events[0], id: "fe-new", displayName: "新记录", observedAt: "2026-09-05T08:00:00.000Z" };
+  const latestSnapshot = {
+    schemaVersion: 1, ownerUid: OWNER, capturedAt: newerEvent.observedAt,
+    completion: "COMPLETE_API_VISIBLE", pageSizeRequested: 20, dataPagesRead: 1,
+    terminalVerificationRequests: 1, requestsMade: 2, rawRecordCount: 1,
+    uniqueRecordCount: 1, crossPageDuplicateCount: 0,
+    hasFilteredFansState: "TRUE", sinkStrategyState: "FALSE",
+    filteredVisibilityObserved: true, optionalMetadataConflictObserved: false,
+    totalNumber: 1, displayTotalNumber: 1, followersCount: 1,
+    terminalEvidence: { page: 2, recordCount: 0, previousCursor: 1, nextCursor: 0, nextPage: 0 },
+    records: [{
+      uid: LAN, screenName: "新记录", ownerFollowing: false, followMe: true,
+      followersCount: null, friendsCount: null, statusesCount: null,
+      createdAt: null, verified: null, verifiedType: null, sourceText: null,
+      optionalMetadataConflict: false,
+    }],
+  };
+  browser.beforeGrant = () => {
+    browser.beforeGrant = null;
+    browser.storage.set(followerKey(OWNER), JSON.stringify({
+      ...followerState, latestSnapshot, events: [...followerState.events, newerEvent],
+    }));
+  };
+  await findButton(originalCards[0], "清除这条").click();
+  assert(!dom.document.body.contains(staleClear), "a changed list invalidates confirmation even at the same count");
+  await staleClear.click();
+  assert(JSON.parse(browser.storage.get(followerKey(OWNER))).events.length === 2,
+    "the invalidated confirmation cannot remove either remaining event");
+  const remainingCards = dom.document.body.querySelectorAll("article");
+  assert(remainingCards.length === 2 && remainingCards[0].textContent.includes("新记录") &&
+    remainingCards[1] === originalCards[1], "new records appear in chronological order while surviving cards keep their nodes");
+  const refreshedBody = dom.document.querySelector(".wfr-body");
+  assert(refreshedBody.querySelector(".wfr-kv-group").textContent.includes("已有快照是上次成功更新") &&
+    refreshedBody.querySelector(".wfr-kv-group").textContent.includes("API 可见粉丝1变化事件2") &&
+    refreshedBody.textContent.includes("微博接口可能过滤了部分粉丝"),
+    "a clear refreshes snapshot details and visibility warning together with the fresh event list");
+
+  const beforeSwitch = browser.storage.get(followerKey(OWNER));
+  await findButton(dom.document.body, "清空全部 2 条本地记录").click();
+  browser.beforeGrant = () => { browser.beforeGrant = null; tab.ownerUid = OTHER; };
+  await findButton(dom.document.body, "确认清空").click();
+  assert(browser.storage.get(followerKey(OWNER)) === beforeSwitch && !browser.storage.has(followerKey(OTHER)),
+    "a login change while the clear operation waits for its lock leaves both accounts untouched");
+  tab.ownerUid = OWNER;
+
+  const oldestEvent = {
+    ...followerState.events[1], id: "fe-oldest", uid: "3003", observedAt: "2026-08-31T08:00:00.000Z",
+  };
+  const stateWithOldest = { ...followerState, events: [...followerState.events, oldestEvent] };
+  const newestEvent = { ...newerEvent, id: "fe-newest", observedAt: "2026-09-06T08:00:00.000Z" };
+  tab.product.renderFollowerEvents(OWNER, stateWithOldest);
+  const [, predecessorCard, oldestCard] = dom.document.body.querySelectorAll("article");
+  const clearOldest = findButton(oldestCard, "清除这条");
+  clearOldest.focus();
+  browser.beforeGrant = () => {
+    browser.beforeGrant = null;
+    browser.storage.set(followerKey(OWNER), JSON.stringify({
+      ...stateWithOldest, events: [...stateWithOldest.events, newerEvent, newestEvent],
+    }));
+  };
+  await clearOldest.click();
+  assert(
+    dom.document.activeElement === predecessorCard.querySelector("a"),
+    `clearing the last event keeps focus on its predecessor after concurrent inserts; got ${dom.document.activeElement.href}`
   );
 
   // 3) Overview: inline Friend Note summary, Note search, and filtered Markdown export.
@@ -1150,6 +1288,67 @@ async function listViewsShowNotesFilterReadAndExport() {
   assert(dom.document.querySelector(".wfr-empty").textContent.includes("没有匹配的事件"), "an unmatched search has a distinct message");
   await findButton(dom.document.body, "重置筛选").click();
   assert(!noMatch.value && dom.document.body.querySelectorAll("article").length === 2, "resetting the filters shows all events");
+
+  browser.storage.set(radarKey(OWNER), JSON.stringify(radarState));
+  tab.product.renderEvents(OWNER, radarState, null, { unreadOnly: true });
+  await findButton(dom.document.body.querySelector("article"), "标为已读").click();
+  assert(dom.document.activeElement === findButton(dom.document.body, "详情") &&
+    dom.document.body.querySelector("article").textContent.includes("路人乙"),
+    "if the read card leaves the filter, focus continues with the next account");
+  await findButton(dom.document.body, "详情").click();
+  browser.beforeGrant = () => { browser.beforeGrant = null; tab.product.closePanel(); };
+  await findButton(dom.document.body, "标为已读").click();
+  assert(!dom.document.querySelector(".wfr-body") &&
+    JSON.parse(browser.storage.get(radarKey(OWNER))).events.every((event) => event.read),
+    "completion after closing the detail saves read state without reopening the panel");
+
+  const mixedOffsets = {
+    ...followerState,
+    events: [
+      { ...followerState.events[0], observedAt: "2026-09-01T08:00:00+08:00" },
+      { ...followerState.events[1], observedAt: "2026-09-01T01:00:00Z" },
+    ],
+  };
+  tab.product.renderFollowerEvents(OWNER, mixedOffsets);
+  assert(dom.document.body.querySelector("article").textContent.includes("路人乙"),
+    "different UTC offsets are ordered by observation time");
+  await findButton(dom.document.body, "导出全部 2 条（CSV）").click();
+  const csv = downloads.at(-1).content;
+  assert(csv.indexOf("路人乙") >= 0 && csv.indexOf("路人乙") < csv.indexOf("阿岚Lan"),
+    "export follows the same order as the cards");
+
+  browser.storage.set(`weiboToolkit.followerRemovalLog.v1.${OWNER}`, JSON.stringify({
+    schemaVersion: 1, ownerUid: OWNER, entries: [
+      { uid: LAN, screenName: "阿岚Lan", removedAt: T },
+      { uid: OTHER, screenName: "路人乙", removedAt: T },
+    ],
+  }));
+  tab.product.showFollowerRemovalLog();
+  const logSearch = dom.document.querySelector(".wfr-search");
+  logSearch.value = OTHER;
+  await logSearch.dispatch("input");
+  await findButton(dom.document.body, "导出匹配的 1 条（CSV）").click();
+  assert(downloads.at(-1).content.includes("路人乙") && !downloads.at(-1).content.includes("阿岚Lan"),
+    "removal log CSV includes only matching records");
+  logSearch.value = "无匹配";
+  await logSearch.dispatch("input");
+  assert(findButton(dom.document.body, "导出匹配的 0 条（CSV）").disabled, "empty log results disable export");
+
+  const count = downloads.length;
+  for (const [open, label] of [
+    [() => tab.product.showFriendNotesManager(), "导出当前档案 CSV"],
+    [() => tab.product.showRelationshipOverview(), "导出当前名单 Markdown"],
+    [() => tab.product.renderEvents(OWNER, radarState), "导出当前 2 条（CSV）"],
+    [() => tab.product.renderFollowerEvents(OWNER, followerState), "导出全部 2 条（Markdown）"],
+    [() => tab.product.showFollowerRemovalLog(), "导出全部 2 条（CSV）"],
+  ]) {
+    open();
+    tab.ownerUid = OTHER;
+    await findButton(dom.document.body, label).click();
+    assert(downloads.length === count && dom.document.body.textContent.includes("没有导出"),
+      `${label} refuses a stale list after switching accounts`);
+    tab.ownerUid = OWNER;
+  }
 }
 
 (async () => {

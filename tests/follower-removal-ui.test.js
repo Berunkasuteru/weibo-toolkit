@@ -122,8 +122,16 @@ async function heldBatchCanBeStopped() {
   const runningBars = () => findAll(view.document.body, (node) => node.classList.contains("wfr-selection-bar-running"));
   assert(runningBars().length === 1, "a running batch marks its bar, so it keeps floating in a small window");
   await stop.click();
+  const waitingFocus = view.document.activeElement;
   view.calls[0].resolve(response('{"ok":1}'));
   await running;
+  assert(waitingFocus !== stop && waitingFocus.getAttribute("tabindex") === "-1" &&
+    waitingFocus.textContent.includes("正在等待当前操作"),
+    "requesting a stop moves focus from the disabled button to the waiting status");
+  const resultFocus = view.document.activeElement;
+  assert(held.contains(resultFocus) && resultFocus.getAttribute("tabindex") === "-1" &&
+    resultFocus.textContent === "已停止后续操作。",
+    "a stopped batch focuses its result when the waiting status disappears");
   assert(view.calls.length === 1, "stop prevents the remaining POST");
   const kept = view.cards().find((card) => card.textContent.includes("粉丝2051"));
   assert(view.count() === "已选择：1 / 200" && kept && view.checkbox(kept).checked,
@@ -142,6 +150,13 @@ async function heldBatchCanBeStopped() {
 async function uncertainSingleInvalidatesBatch() {
   const view = openHygiene();
   await selectAcrossPages(view);
+  const remove = findButton(view.cards()[0], "移除粉丝");
+  await remove.click();
+  const cancel = findButton(view.cards()[0], "取消");
+  assert(view.document.activeElement === cancel, "single removal defaults to cancel");
+  await cancel.click();
+  assert(view.document.activeElement === remove && !remove.disabled && view.calls.length === 0,
+    "cancel returns to the original enabled button without a request");
   await findButton(view.document.body, "移除所选粉丝").click();
   const oldConfirm = findButton(view.document.body, "确认移除 2 个");
   await findButton(view.cards()[0], "移除粉丝").click();

@@ -590,8 +590,7 @@
 
   // A local record of the accounts this Toolkit removed. Removal cannot be
   // undone, so this is the only place to look up afterwards who went and when.
-  // It lives in this browser, per account, outside the backup, and keeps the
-  // most recent entries only.
+  // Backup v4 includes the most recent entries stored for this account.
   const FOLLOWER_REMOVAL_LOG_PREFIX = "weiboToolkit.followerRemovalLog.v1.";
   const FOLLOWER_REMOVAL_LOG_LIMIT = 5000;
 
@@ -754,7 +753,7 @@
     body.append(
       createElement(
         "p",
-        "只记录通过 Toolkit 成功移除的粉丝，保存在当前浏览器，不进备份，最多保留最近 " +
+        "只记录通过 Toolkit 成功移除的粉丝，保存在当前浏览器，并随完整备份导出。最多保留最近 " +
           String(FOLLOWER_REMOVAL_LOG_LIMIT) +
           " 条。",
         "wfr-muted"
@@ -772,21 +771,16 @@
       return;
     }
     const actions = createElement("div", null, "wfr-actions");
-    const exportButton = createElement("button", "导出 CSV", "wfr-button");
+    const exportButton = createElement("button", null, "wfr-button");
     exportButton.type = "button";
     const exportStatus = createElement("p", "", "wfr-muted wfr-hygiene-preset-status");
     exportStatus.setAttribute("role", "status");
     exportStatus.setAttribute("aria-live", "polite");
     exportButton.addEventListener("click", () => {
-      // The list on this page belongs to the account it was opened for.
-      const current = determineCurrentUid();
-      if (!current.ok || current.uid !== owner.uid) {
-        exportStatus.textContent = "登录账号已变化，没有导出。请重新打开移除记录。";
-        return;
-      }
+      if (!canExportList(owner.uid, exportStatus)) return;
       try {
         downloadFile(
-          buildFollowerRemovalLogCsv(newestFirst),
+          buildFollowerRemovalLogCsv(matching),
           "weibo-toolkit-removed-followers-" + owner.uid + ".csv",
           "text/csv;charset=utf-8"
         );
@@ -796,7 +790,6 @@
       }
     });
     actions.append(exportButton);
-    body.append(actions, exportStatus);
 
     const search = createElement("input", null, "wfr-search");
     search.type = "search";
@@ -811,7 +804,7 @@
     const moreButton = createElement("button", "加载更多", "wfr-button");
     moreButton.type = "button";
     moreActions.append(moreButton);
-    body.append(search, summary, list, moreActions);
+    body.append(search, summary, actions, exportStatus, list, moreActions);
 
     const notesLoaded = loadFriendNotesState(owner.uid);
     const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
@@ -866,6 +859,11 @@
                 (entry.screenName || "").toLowerCase().includes(needle)
             );
       shown = 0;
+      exportStatus.textContent = "";
+      exportButton.disabled = matching.length === 0;
+      exportButton.textContent = needle === ""
+        ? `导出全部 ${matching.length} 条（CSV）`
+        : `导出匹配的 ${matching.length} 条（CSV）`;
       summary.textContent =
         needle === ""
           ? "共 " + String(newestFirst.length) + " 条移除记录"
@@ -882,14 +880,13 @@
       renderMore(initialLimit);
     }
     search.addEventListener("input", () => renderList());
-    moreButton.addEventListener("click", () => renderMore());
+    bindLoadMore(moreButton, list, renderMore, "a");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
   }
 
-  // Saved filter sets are a convenience preference of this browser, like the
-  // page options: per account, never part of a backup, and never trusted
-  // blindly. Every stored set goes through normalizeHygieneFilters again.
+  // Backup v4 covers saved filter sets per account. Every stored set goes
+  // through normalizeHygieneFilters again.
   const FOLLOWER_HYGIENE_PRESETS_PREFIX =
     "weiboToolkit.followerHygienePresets.v1.";
   const FOLLOWER_HYGIENE_PRESET_LIMIT = 8;
@@ -1430,6 +1427,7 @@
           if (typeof removalState.clearSingleConfirmation === "function") {
             removalState.clearSingleConfirmation(dismissThisConfirmation);
           }
+          removeButton.focus();
         });
         confirmButton.addEventListener("click", async () => {
           cancelButton.disabled = true;
@@ -1443,6 +1441,7 @@
         confirmationActions.append(cancelButton, confirmButton);
         confirmation.append(confirmationActions);
         item.append(confirmation);
+        cancelButton.focus();
       });
       actions.append(removeButton);
       item.append(status);
@@ -1877,6 +1876,8 @@
     body.append(filterBar);
 
     const controls = createElement("div", null, "wfr-hygiene-controls");
+    controls.id = "wfr-hygiene-filters";
+    filterToggle.setAttribute("aria-controls", controls.id);
     const presetGroup = createElement("div", null, "wfr-hygiene-group");
     presetGroup.append(
       createElement("span", "筛选方案", "wfr-hygiene-group-label")
@@ -2062,6 +2063,7 @@
     resetFiltersButton.type = "button";
     const collapseButton = createElement("button", "收起筛选", "wfr-button");
     collapseButton.type = "button";
+    collapseButton.setAttribute("aria-controls", controls.id);
     collapseActions.append(resetFiltersButton, collapseButton);
     controls.append(collapseActions);
     body.append(controls);
@@ -2128,6 +2130,7 @@
     const batchProgressNode = createElement("span", "", "wfr-selection-count");
     batchProgressNode.setAttribute("role", "status");
     batchProgressNode.setAttribute("aria-live", "polite");
+    batchProgressNode.setAttribute("tabindex", "-1");
     const stopBatchButton = createElement(
       "button",
       "停止后续操作",
@@ -2237,6 +2240,8 @@
         filters.activeCount === 0 ? "设置筛选" : "修改筛选";
       filterToggle.hidden = filtersExpanded;
       controls.hidden = !filtersExpanded;
+      filterToggle.setAttribute("aria-expanded", String(filtersExpanded));
+      collapseButton.setAttribute("aria-expanded", String(filtersExpanded));
     }
 
     function renderPaginationState() {
@@ -2286,8 +2291,9 @@
       clearSelectionButton.disabled = selectedUids.size === 0 || busy || batchActive;
       batchRemoveButton.disabled = selectedUids.size === 0 || busy;
       if (batchActive) {
-        batchProgressNode.textContent =
-          batchStatus.current > 0
+        batchProgressNode.textContent = batchStatus.stopRequested
+          ? "正在等待当前操作完成…"
+          : batchStatus.current > 0
             ? "正在移除：" +
               String(batchStatus.current) +
               " / " +
@@ -2296,6 +2302,9 @@
         stopBatchButton.textContent = batchStatus.stopRequested
           ? "正在停止…"
           : "停止后续操作";
+        if (batchStatus.stopRequested && document.activeElement === stopBatchButton) {
+          batchProgressNode.focus();
+        }
         stopBatchButton.disabled = batchStatus.stopRequested;
         selectionMessageNode.textContent = batchStatus.stalled
           ? "当前操作超过 " +
@@ -2577,15 +2586,9 @@
           "h3",
           "确认移除这 " + String(records.length) + " 个粉丝？"
         ),
-        createElement("p", "这会修改真实的微博关系。", "wfr-muted"),
         createElement(
           "p",
           "移除后，这些账号将不再是你的粉丝。",
-          "wfr-muted"
-        ),
-        createElement(
-          "p",
-          "Weibo Toolkit 无法自动恢复这些操作。",
           "wfr-muted"
         ),
         createElement(
@@ -2602,6 +2605,8 @@
       // Every selected account stays inspectable, but the list scrolls inside the
       // confirmation so the cancel/confirm controls stay on screen however many.
       const names = createElement("ul", null, "wfr-confirm-list");
+      names.setAttribute("tabindex", "0");
+      names.setAttribute("aria-label", "待移除的粉丝");
       for (const record of records) {
         const reason = protectedReasons.get(record.uid);
         names.append(
@@ -2611,7 +2616,9 @@
           )
         );
       }
-      confirmation.append(names);
+      const warning = createElement("p", "将修改真实微博关系，无法自动恢复。", "wfr-error");
+      warning.id = "wfr-batch-removal-warning";
+      confirmation.append(names, warning);
       const actions = createElement("div", null, "wfr-actions");
       const cancel = createElement("button", "取消", "wfr-button");
       const confirm = createElement(
@@ -2621,10 +2628,20 @@
       );
       cancel.type = "button";
       confirm.type = "button";
+      confirm.setAttribute("aria-describedby", warning.id);
       cancel.addEventListener("click", () => {
         if (batchConfirmation !== confirmation) return;
         invalidateBatchConfirmation();
         renderSelectionToolbar();
+        // A filter change or a scan that started while the confirmation was open
+        // can hide the toolbar or disable the button, and focusing either is a
+        // no-op that drops focus to the body. The filter toggle and its collapse
+        // button are always exactly one of them visible.
+        if (!batchRemoveButton.disabled && !selectionToolbar.hidden) {
+          batchRemoveButton.focus();
+        } else {
+          (filtersExpanded ? collapseButton : filterToggle).focus();
+        }
       });
       confirm.addEventListener("click", async () => {
         if (
@@ -2680,6 +2697,7 @@
       if (typeof batchPanel.scrollIntoView === "function") {
         batchPanel.scrollIntoView({ block: "nearest" });
       }
+      cancel.focus();
     }
 
     // A removal request has no deadline on purpose: aborting it would not say
@@ -2723,6 +2741,7 @@
         renderPaginationState();
         renderBatchPanel();
         refreshVisibleCards();
+        stopBatchButton.focus();
         const batchPromise = startFollowerRemovalBatch(records, owner.uid, {
           isStopRequested: () => batchStopRequested,
           onProgress(progress) {
@@ -2773,9 +2792,15 @@
       }
       // Redraw from the first page: the accounts just removed drop out of the
       // list and the next candidates move up, ready for another batch.
+      const focusWasInBatchControls = batchControls.contains(document.activeElement);
       currentPage = 1;
       renderResults(false);
       renderBatchPanel();
+      if (focusWasInBatchControls) {
+        const result = batchPanel.children[0];
+        result.setAttribute("tabindex", "-1");
+        result.focus();
+      }
     }
 
     function renderResults(resetPage) {
@@ -2907,6 +2932,7 @@
     filterToggle.addEventListener("click", () => {
       filtersExpanded = true;
       renderFilterBar(normalizeHygieneFilters(readFilters()));
+      (presetSelect.disabled ? collapseButton : presetSelect).focus();
     });
     resetFiltersButton.addEventListener("click", () => {
       if (batchStatus && batchStatus.active) return;
@@ -2920,6 +2946,7 @@
     collapseButton.addEventListener("click", () => {
       filtersExpanded = false;
       renderFilterBar(normalizeHygieneFilters(readFilters()));
+      filterToggle.focus();
     });
 
     renderPresetOptions("");

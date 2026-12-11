@@ -2551,7 +2551,7 @@
     if (changelog === null) return false;
     let body;
     try {
-      body = showPanel(`Weibo Toolkit v${version} 新功能`);
+      body = showPanel(`Weibo Toolkit v${version} 更新说明`);
       appendChangelogSections(body, changelog);
       const actions = createElement("div", null, "wfr-actions");
       const acknowledge = createElement(

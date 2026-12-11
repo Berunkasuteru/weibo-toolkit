@@ -79,7 +79,7 @@
   function sortEventsNewestFirst(events) {
     return [...events].sort(
       (a, b) =>
-        b.detectedAt.localeCompare(a.detectedAt) || b.id.localeCompare(a.id)
+        Date.parse(b.detectedAt) - Date.parse(a.detectedAt) || b.id.localeCompare(a.id)
     );
   }
 
@@ -89,6 +89,14 @@
     return sortEventsNewestFirst(
       events.filter((event) => event.subjectUid === subjectUid)
     );
+  }
+
+  function countEventsBySubject(events) {
+    const counts = new Map();
+    for (const event of events) {
+      counts.set(event.subjectUid, (counts.get(event.subjectUid) || 0) + 1);
+    }
+    return counts;
   }
 
   function bestDisplayName(state, subjectUid) {
@@ -206,7 +214,8 @@
       scrollTop: Number(body.scrollTop) || 0,
     });
 
-    async function markReadAndRefresh(ids) {
+    async function markReadAndRefresh(ids, subjectUid) {
+      const index = subjectUid ? groupList.findIndex((group) => group[0].subjectUid === subjectUid) : -1;
       const saved = await persistEventsReadByIds(ownerUid, ids);
       if (!panelRoot?.contains(body)) {
         if (saved.ok) refreshUnreadBadge();
@@ -216,7 +225,12 @@
         showFailure("标记失败", saved, captureReturnToEvents());
         return;
       }
-      renderEvents(ownerUid, saved.state, "已标为已读。", captureSavedView());
+      const savedView = captureSavedView();
+      if (index >= 0) {
+        savedView.focusSubjectUid = subjectUid;
+        savedView.focusIndex = index;
+      }
+      renderEvents(ownerUid, saved.state, "已标为已读。", savedView);
     }
 
     const search = createElement("input", null, "wfr-search");
@@ -267,16 +281,18 @@
     const exportButtons = [["csv", "CSV"], ["markdown", "Markdown"]].map(([format, label]) => {
       const button = createElement("button", null, "wfr-button");
       button.type = "button";
-      button.addEventListener("click", () =>
-        exportEvents(ownerUid, matching, format, captureReturnToEvents())
-      );
+      button.addEventListener("click", () => {
+        if (!canExportList(ownerUid, summary)) return;
+        exportEvents(ownerUid, matching, format, captureReturnToEvents());
+      });
       actions.append(button);
       return { button, label };
     });
     body.append(summary, actions, createElement("p", "恢复数据请使用 JSON 备份。", "wfr-muted"), list, moreActions);
 
     const newestFirst = sortEventsNewestFirst(state.events);
-    const totalAccounts = new Set(newestFirst.map((event) => event.subjectUid)).size;
+    const historyCounts = countEventsBySubject(newestFirst);
+    const totalAccounts = historyCounts.size;
     // Read once per render of the page; the cards only need to know whether a
     // note exists. Unreadable notes simply mean no shortcut is offered.
     const notesLoaded = loadFriendNotesState(ownerUid);
@@ -302,6 +318,7 @@
             ownerUid,
             state,
             group,
+            historyCounts.get(group[0].subjectUid),
             notedUids,
             captureReturnToEvents,
             markReadAndRefresh
@@ -311,7 +328,7 @@
       shown += next.length;
       const remaining = groupList.length - shown;
       moreActions.hidden = remaining <= 0;
-      moreButton.textContent = `加载更多（还有 ${remaining} 条）`;
+      moreButton.textContent = `加载更多（还有 ${remaining} 个账号）`;
     }
 
     function renderList(initialLimit = FRIEND_NOTES_PAGE_SIZE) {
@@ -370,9 +387,17 @@
     search.addEventListener("input", () => renderList());
     typeSelect.addEventListener("change", () => renderList());
     unreadInput.addEventListener("change", () => renderList());
-    moreButton.addEventListener("click", () => renderMore());
+    bindLoadMore(moreButton, list, renderMore, "button");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
+    if (rawView.focusSubjectUid) {
+      // With unread-only enabled the card can disappear. Continue with the
+      // next account at that position, or the last one on the page.
+      const same = groupList.findIndex((group) => group[0].subjectUid === rawView.focusSubjectUid);
+      const index = same >= 0 && same < shown ? same : Math.min(rawView.focusIndex, shown - 1);
+      const target = shown ? list.children[index] : list;
+      target.querySelector("button").focus();
+    }
   }
 
   // group: the matching events of one account, newest first.
@@ -380,6 +405,7 @@
     ownerUid,
     state,
     group,
+    historyCount,
     notedUids,
     captureReturn,
     onMarkRead
@@ -419,13 +445,12 @@
       readButton.type = "button";
       readButton.addEventListener("click", async () => {
         readButton.disabled = true;
-        await onMarkRead(unreadIds);
+        await onMarkRead(unreadIds, event.subjectUid);
       });
       actions.append(readButton);
     }
     // The whole stored history of the account, not just what the search
     // matched: that is what the timeline behind the button shows.
-    const historyCount = eventsForSubject(state.events, event.subjectUid).length;
     if (historyCount > 1) {
       const moreButton = createElement(
         "button",
@@ -511,6 +536,10 @@
       readButton.addEventListener("click", async () => {
         readButton.disabled = true;
         const saved = await persistEventsReadByIds(ownerUid, new Set([event.id]));
+        if (!panelRoot?.contains(body)) {
+          if (saved.ok) refreshUnreadBadge();
+          return;
+        }
         if (!saved.ok) {
           showFailure("标记失败", saved);
           return;

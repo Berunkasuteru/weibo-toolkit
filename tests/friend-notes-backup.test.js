@@ -448,7 +448,13 @@ function onGrant(browser, lockName, occurrence, action) {
   delete withoutNotes.friendNotes;
   const withoutFollower = JSON.parse(v3File());
   delete withoutFollower.followerState;
+  const duplicateRadar = radarState("duplicate");
+  duplicateRadar.events.push({ ...duplicateRadar.events[0], subjectUid: "9102" });
+  const duplicateFollower = followerState("duplicate");
+  duplicateFollower.events.push({ ...duplicateFollower.events[0], uid: "9103" });
   const rejections = [
+    [v4File({ state: duplicateRadar }), OWNER, "DUPLICATE_EVENT_ID"],
+    [v4File({ followerState: duplicateFollower }), OWNER, "DUPLICATE_EVENT_ID"],
     [JSON.stringify(withoutNotes), OWNER, "MISSING_FRIEND_NOTES"],
     [JSON.stringify(withoutFollower), OWNER, "MISSING_FOLLOWER_STATE"],
     [v3File(), OTHER_OWNER, "OWNER_UID_MISMATCH"],
@@ -496,6 +502,13 @@ function onGrant(browser, lockName, occurrence, action) {
   tab.ownerUid = OWNER;
   assert(!ownerChanged.ok && ownerChanged.reason === "OWNER_UID_MISMATCH", "owner re-check");
   assertStored(browser, R_CURRENT, F_CURRENT, N_CURRENT, "owner change");
+
+  const preview = tab.product.readV4RestorePreviewTokens(OWNER);
+  onGrant(browser, RADAR_LOCK, 1, () => { tab.ownerUid = OTHER_OWNER; });
+  const switched = await restore(validate(v4File(), OWNER), R_CURRENT, F_CURRENT, N_CURRENT, preview.tokens);
+  tab.ownerUid = OWNER;
+  assert(!switched.ok && switched.reason === "OWNER_UID_MISMATCH" && browser.writes.length === 0,
+    "an account switch while waiting for the first write lock cancels the entire restore");
 
   // ---- Changes made after the preview ------------------------------------
   // Notes edited in another tab while the preview was open: nothing is written.

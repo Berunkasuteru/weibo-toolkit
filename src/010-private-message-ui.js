@@ -52,9 +52,10 @@
     const ROOT_ID = "wfr-pm-export-root";
     let generation = 0;
     let task = null;
+    let choosingFile = false;
     let root = null;
     let scheduled = false;
-    let controlParticipantUid = null;
+    let controlConversation = null;
 
     function setUi(mode, text) {
       if (!root) return;
@@ -78,15 +79,34 @@
       if (root.dataset.mode !== mode) root.dataset.mode = mode;
     }
 
+    function sameConversation(context, session) {
+      return context.ok && context.ownerUid === session?.ownerUid &&
+        context.participantUid === session.participantUid;
+    }
+
+    function setIdleUi(context, statusContext, text) {
+      if (!context.ok) {
+        controlConversation = null;
+        setUi("disabled", "仅支持当前普通单聊");
+        return;
+      }
+      controlConversation = { ownerUid: context.ownerUid, participantUid: context.participantUid };
+      setUi("idle", sameConversation(context, statusContext) ? text : "");
+    }
+
     const privateMessagePickerWindow = resolveSaveFilePickerWindow;
 
     function ensureControl() {
       scheduled = false;
       const context = privateMessageConversationContext();
+      // Abort pending reads even when the chat surface itself disappears.
+      // A file already being committed must finish without exposing its status.
+      const switched = task && !sameConversation(context, task.session);
+      if (switched && !task.cancelled && !task.saving) cancelExport();
       const messageSurface = document.querySelector(".right-container .message");
       if (!messageSurface) {
         root = null;
-        controlParticipantUid = null;
+        controlConversation = null;
         return;
       }
       const existing = document.getElementById(ROOT_ID);
@@ -126,20 +146,13 @@
         root.append(button, status, checkpoint);
         messageSurface.append(root);
       }
-      if (task?.cancelled) setUi("disabled", "正在取消…");
+      if (switched) setUi("disabled", "");
+      else if (choosingFile) setUi("disabled", "正在选择保存位置…");
+      else if (task?.saving) setUi("disabled", "正在保存文件…");
+      else if (task?.cancelled) setUi("disabled", "正在取消…");
       else if (task?.checkpoint) setUi("checkpoint", task.progress);
       else if (task) setUi("running", task.progress);
-      else if (context.ok) {
-        const status =
-          controlParticipantUid === context.participantUid
-            ? root.querySelector("span")?.textContent || ""
-            : "";
-        controlParticipantUid = context.participantUid;
-        setUi("idle", status);
-      } else {
-        controlParticipantUid = null;
-        setUi("disabled", "仅支持当前普通单聊");
-      }
+      else setIdleUi(context, controlConversation, root.querySelector("span")?.textContent);
     }
 
     function scheduleEnsure() {
@@ -224,35 +237,6 @@
       });
     }
 
-    function waitForAutomaticRest(session, token, delayMs = AUTO_REST_MS) {
-      throwIfStale(session, token);
-      const activeTask = task;
-      activeTask.controller = null;
-      activeTask.resting = true;
-      activeTask.progress = `已读取 ${activeTask.recordsRead} 条 · 长对话短暂休息中…`;
-      setUi("running", activeTask.progress);
-      return new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          activeTask.restCancel = null;
-          activeTask.resting = false;
-          try {
-            throwIfStale(session, token);
-            activeTask.progress = `正在读取：${activeTask.recordsRead} 条 · ${activeTask.pagesRead} 页`;
-            setUi("running", activeTask.progress);
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
-        }, delayMs);
-        activeTask.restCancel = () => {
-          clearTimeout(timeout);
-          activeTask.restCancel = null;
-          activeTask.resting = false;
-          reject(new Error("USER_CANCELLED"));
-        };
-      });
-    }
-
     function handleCheckpointAction(action) {
       const checkpoint = task?.checkpoint;
       if (!checkpoint) return;
@@ -283,12 +267,12 @@
         requestNumber += 1
       ) {
         throwIfStale(session, token);
-        if (requestNumber > 1) {
-          await new Promise((resolve) => setTimeout(resolve, REQUEST_DELAY_MS));
-          throwIfStale(session, token);
-        }
         const controller = new AbortController();
         task.controller = controller;
+        if (requestNumber > 1) {
+          await cancellableDelay(REQUEST_DELAY_MS, controller.signal);
+          throwIfStale(session, token);
+        }
         const data = await requestPage(session, cursor, controller);
         throwIfStale(session, token);
         const page = validatePrivateMessagePage(data, cursor, seenIds);
@@ -311,7 +295,6 @@
         }
         registerPrivateMessageCursor(seenCursors, page.nextCursor);
         cursor = page.nextCursor;
-        task.pagesRead = requestNumber;
         task.recordsRead = newestToOldest.length;
         task.progress = `正在读取：${newestToOldest.length} 条 · ${requestNumber} 页`;
         setUi("running", task.progress);
@@ -321,8 +304,13 @@
           MAX_PM_HISTORY_REQUESTS
         );
         if (boundary === "AUTO_REST") {
-          await waitForAutomaticRest(session, token);
+          const reading = task.progress;
+          task.progress = `已读取 ${task.recordsRead} 条 · 长对话短暂休息中…`;
+          setUi("running", task.progress);
+          await cancellableDelay(AUTO_REST_MS, controller.signal);
           throwIfStale(session, token);
+          task.progress = reading;
+          setUi("running", reading);
         } else if (boundary === "SAFETY_FUSE") {
           const outcome = await waitForSafetyFuse();
           if (outcome === "CANCELLED") throw new Error("USER_CANCELLED");
@@ -379,18 +367,21 @@
     // any network work, because the user activation would otherwise be gone by
     // the time a long conversation finished reading.
     async function beginExport() {
-      const picker = privateMessagePickerWindow();
-      if (picker === null) {
-        await startExport();
-        return;
-      }
+      if (choosingFile) return;
       const context = privateMessageConversationContext();
       if (!context.ok) {
         setUi("disabled", "仅支持当前普通单聊");
         return;
       }
+      const picker = privateMessagePickerWindow();
+      if (picker === null) {
+        await startExport(context);
+        return;
+      }
       const startedAt = new Date();
       let fileHandle;
+      choosingFile = true;
+      setUi("disabled", "正在选择保存位置…");
       try {
         fileHandle = await picker.showSaveFilePicker.call(picker, {
           suggestedName: privateMessageFilename(
@@ -408,13 +399,19 @@
       } catch (error) {
         // Cancelling is a normal outcome, not an export failure, and nothing is
         // written to Downloads instead.
-        setUi(
-          "idle",
+        setIdleUi(
+          privateMessageConversationContext(),
+          context,
           error?.name === "AbortError" ? "已取消" : "未能选择保存位置，未开始导出"
         );
         return;
+      } finally {
+        choosingFile = false;
+        scheduleEnsure();
       }
-      await startExport({ fileHandle, startedAt });
+      // The filename and the first page request belong to the same conversation.
+      // collectHistory checks both captured UIDs before making that request.
+      await startExport(context, { fileHandle, startedAt });
     }
 
     function failureText(code) {
@@ -442,12 +439,7 @@
       return messages[code] || "导出失败，未生成文件";
     }
 
-    async function startExport(options = {}) {
-      const context = privateMessageConversationContext();
-      if (!context.ok) {
-        setUi("disabled", "仅支持当前普通单聊");
-        return;
-      }
+    async function startExport(context, options = {}) {
       const token = ++generation;
       const session = {
         ownerUid: context.ownerUid,
@@ -459,11 +451,10 @@
       };
       task = {
         token,
+        session,
         controller: null,
         checkpoint: null,
-        resting: false,
-        restCancel: null,
-        pagesRead: 0,
+        saving: false,
         recordsRead: 0,
         progress: "正在读取：0 条 · 0 页",
       };
@@ -485,6 +476,8 @@
           session.participantUid
         );
         if (options.fileHandle) {
+          task.saving = true;
+          setUi("disabled", "正在保存文件…");
           await writeMarkdownToChosenFile(options.fileHandle, markdown);
         } else {
           downloadMarkdown(markdown, filename);
@@ -495,8 +488,9 @@
           bytes >= 1024 * 1024
             ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
             : `${Math.ceil(bytes / 1024)} KB`;
-        setUi(
-          "idle",
+        setIdleUi(
+          privateMessageConversationContext(),
+          session,
           `${result.termination === "NATURAL_END" ? "已导出" : "已导出当前已读取"} ${result.records.length.toLocaleString()} 条 · ${characterCount.toLocaleString()} 字符 · ${size}`
         );
       } catch (error) {
@@ -506,8 +500,8 @@
             : error?.message || error?.name;
         if (task?.token === token) {
           const visible = privateMessageConversationContext();
-          if (visible.ok) controlParticipantUid = visible.participantUid;
-          setUi("idle", failureText(code));
+          const contextChanged = code === "ACCOUNT_CHANGED" || code === "CONVERSATION_CHANGED";
+          setIdleUi(visible, contextChanged ? visible : session, failureText(code));
         }
       } finally {
         if (task?.token === token) {
@@ -520,14 +514,13 @@
     }
 
     function cancelExport() {
-      if (!task) return;
+      if (!task || task.saving) return;
       if (task.checkpoint) {
         handleCheckpointAction("cancel");
         return;
       }
       generation += 1;
       task.cancelled = true;
-      task.restCancel?.();
       task.controller?.abort();
       setUi("disabled", "正在取消…");
     }
@@ -554,6 +547,28 @@
     `;
     document.head.append(style);
     ensureControl();
-    const observer = new MutationObserver(scheduleEnsure);
-    observer.observe(document.body, { childList: true, subtree: true });
+    // Weibo can switch the selected session or initialize the chat header by
+    // changing classes on existing nodes.
+    const observer = new MutationObserver((mutations) => {
+      const chatChanged = mutations.some(({ type, target }) => {
+        if (type === "childList") return true;
+        if (type === "characterData") {
+          return target.parentElement?.closest(
+            ".user .hidden, .sessionlist.active .hidden, .sessionlist.active .username"
+          );
+        }
+        return (
+          target.classList.contains("sessionlist") ||
+          target.closest(".right-container .message header")
+        );
+      });
+      if (chatChanged) scheduleEnsure();
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class"],
+      characterData: true,
+    });
   }

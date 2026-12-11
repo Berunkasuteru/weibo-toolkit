@@ -60,11 +60,12 @@
         reason: "INVALID_EXPORTED_AT",
       };
     }
-    if (!isValidStoredState(backup.state, backup.ownerUid)) {
+    const radarError = radarStateError(backup.state, backup.ownerUid);
+    if (radarError) {
       return {
         ok: false,
         failureKind: "BACKUP_RESTORE_ERROR",
-        reason: "INVALID_STATE",
+        reason: radarError,
       };
     }
     // v1 predates follower backup coverage: it says nothing about follower state,
@@ -79,14 +80,14 @@
           reason: "MISSING_FOLLOWER_STATE",
         };
       }
-      if (
-        backup.followerState !== null &&
-        !isValidFollowerStoredState(backup.followerState, backup.ownerUid)
-      ) {
+      const followerError = backup.followerState === null
+        ? null
+        : followerStateError(backup.followerState, backup.ownerUid);
+      if (followerError) {
         return {
           ok: false,
           failureKind: "BACKUP_RESTORE_ERROR",
-          reason: "INVALID_FOLLOWER_STATE",
+          reason: followerError,
         };
       }
       followerCovered = true;
@@ -912,6 +913,12 @@
     const initial = await withFriendRadarStateLock(
       validated.ownerUid,
       async () => {
+        // The account can change while waiting for the first write lock.
+        // Once writes start, finish or roll back the same owner's transaction.
+        const lockedOwner = determineCurrentUid();
+        if (!lockedOwner.ok || lockedOwner.uid !== validated.ownerUid) {
+          return { ok: false, failureKind: "BACKUP_RESTORE_ERROR", reason: "OWNER_UID_MISMATCH" };
+        }
         const fresh = currentFriendRadarRestoreToken(validated.ownerUid);
         if (!fresh.ok) return fresh;
         if (fresh.raw !== expectedCurrentRaw) {
@@ -1662,6 +1669,14 @@
         : Object.keys(v4DomainsForBackup.profileVisits).length
     );
     addLine(body, nativeSave ? "文件名" : "建议文件名", saveResult.filename);
+  }
+
+  // Each list holds a local snapshot for the account that opened it.
+  function canExportList(ownerUid, status) {
+    const current = determineCurrentUid();
+    if (current.ok && current.uid === ownerUid) return true;
+    status.textContent = "无法确认仍是原登录账号，没有导出。请重新打开列表。";
+    return false;
   }
 
   function deliverTableExport({
