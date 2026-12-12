@@ -1,49 +1,54 @@
-# Pre-Release Live Page Checklist
+# Live release checklist
 
-Automated tests and synthetic DOM fixtures do not replace live Weibo pages. Before publishing a release, walk through this checklist (~10 minutes) in a logged-in desktop browser. No real follower-removal request needs to be sent (stop at the confirmation dialog in Section 5).
+Before publishing, sign in to [Weibo](https://weibo.com/) on desktop. Use test data you can edit and keep exported files private.
 
-## 1. Startup, Home & Unified Updates
+> **Preview only.** Cancel follower removals and leave the restore preview without confirming.
 
-- [ ] Open `https://weibo.com/`; the bottom-right **Weibo Toolkit** launcher button appears.
-- [ ] Open Home; the **Update All** card, four module cards, and **Backup & Settings** section render without horizontal scrolling.
-- [ ] Press `Escape` to close the panel; focus returns to the launcher button.
-- [ ] Narrow the window to half width; no panel content is clipped.
-- [ ] Start **Update All**; confirm Step 1 (Friend Radar) transitions cleanly into Step 2 (Follower Snapshot), single-module update buttons remain disabled mid-run, cancelling mid-Step 1 preserves both baselines, and cancelling mid-Step 2 preserves the saved Friend Radar snapshot.
-- [ ] Close the progress panel mid-scan and reopen Home; the active card displays **View Progress**, and background completion enables **View Result**.
+## Home and updates
 
-## 2. Friend Radar, Events & Overview
+- [ ] Open **Weibo Toolkit** at the bottom right. At full and half width, check that **一键全部更新**, four tool cards, and **备份与设置** fit without clipping or horizontal scrolling.
+- [ ] Press `Escape`. Focus returns to the launcher.
+- [ ] Start **一键全部更新**. The toolkit scans the following list first, then followers. Individual update buttons stay disabled.
+- [ ] Cancel each step on separate runs. Cancelling step one preserves both snapshots. Cancelling step two keeps the new following list and previous follower list.
+- [ ] Close the panel mid-scan. Home offers **查看进度** during the scan and **查看结果** after background completion.
+- [ ] View the result. **回看上次手动更新** reopens it without rescanning.
 
-- [ ] Filter Relationship Events by type and unread-only status, search by nickname/UID/Friend Note, and test card/detail quick mark-as-read; verify search/filter/scroll state restores on return.
-- [ ] Filter Follower Events by type and search by Friend Note, then export filtered Follower Events as CSV and Markdown.
-- [ ] Search Relationship Overview by Friend Note content/tag and export the filtered following list as CSV and Markdown.
+## Relationships and followers
 
-## 3. Friend Notes & Feed Bookmarks
+- [ ] In **关系雷达 → 查看事件**, filter by type and unread status. Search by nickname, UID, and note. Mark events as read from cards and details. Check focus, filters, and scroll position on return.
+- [ ] Filter **粉丝变化** by type and note. Check the export count and hidden clear-all action. Compare CSV and Markdown exports with matching rows.
+- [ ] Search **关系概览** by note text and tag. Verify that CSV and Markdown contain only matching accounts.
 
-- [ ] Open another user's `/u/<UID>` profile and save a note via **Friend Notes**.
-- [ ] In the Friend Notes manager, use **Create / View by UID** to jump to a UID, verify invalid input errors, and export current filtered notes as CSV and Markdown.
-- [ ] Start editing a note and click **Close** without saving; verify the unsaved-changes confirmation appears.
-- [ ] Enable **Show Friend Notes on feed**; confirm compact icon-only bookmarks appear beside authors (solid when noted, dot badge for local historical nicknames) without layout jitter, and clicking opens a viewport-safe card in light/dark themes.
+## Friend notes
 
-## 4. Browsing Experience & Stepmeter
+- [ ] Visit another user’s `/u/<UID>` profile and save a test note in **友人档案**.
+- [ ] Try invalid and valid IDs in **按 UID 新建/查看档案**. Verify the error and the account shown. Check filtered CSV and Markdown exports.
+- [ ] Edit a note, select **关闭**, and decline to discard the draft. Edits remain.
+- [ ] Enable **在信息流显示友人档案**. Look for solid bookmarks on authors with notes and dots for nickname history. In light and dark themes, cards fit the viewport without shifting the feed.
 
-- [ ] Toggle each switch under the **Cleanup** tab; the corresponding page element hides and restores immediately.
-- [ ] Enable **Hide promoted feed posts** and scroll several screens; no layout jumps or blank gaps remain.
-- [ ] Enable **Show profile mini-facts** and visit another user's profile; local facts and visit counts render as expected.
+## Browsing and usage
 
-## 5. Follower Hygiene & Removal Log
+- [ ] Toggle each **浏览体验 → 净化** switch. Check that elements hide and return. Pick a sidebar card by keyboard and undo the change.
+- [ ] Enable **隐藏信息流中的推广内容**. Scroll several screens and check for jumps or gaps.
+- [ ] Enable **显示主页小档案**. Visit another profile and check local details and visit counts.
+- [ ] Enable **记录网页版使用统计** and check today’s figures in **查看微博计步器**. Restore the original settings.
 
-- [ ] Filter by Friend Note status (`has note` / `no note`), Friend Note tag, minimum follower/post counts, and registration cutoff; verify sorting by follower/post counts descending keeps missing values last.
-- [ ] Save a preset, reset filters, and re-apply the preset.
-- [ ] Use **Select Page** and **Select in Order** across pages; confirm mutuals and noted accounts display skip notices and are excluded from bulk selection.
-- [ ] Open **Removal Log**, check search and CSV export, then return to Hygiene; filters, page, and scroll position are restored.
-- [ ] Click **Remove Selected Followers**; verify the confirmation list and exact count, then **Cancel (do not confirm)**.
+## Follower review
 
-## 6. Private Message Export
+- [ ] Filter **粉丝体检** by note presence, tag, minimum follower and post counts, and registration cutoff. Sort each count descending. Missing values come last.
+- [ ] Save a preset, reset filters, then reapply it.
+- [ ] Try **选择当前页** and **按顺序选满** across pages. Verify skip notices and exclusions for mutual follows and accounts with readable notes.
+- [ ] In **移除记录**, search by UID or nickname. If records exist, compare the CSV count and contents with the matches. Check filters, page, and scroll position on return.
+- [ ] Preview **移除粉丝** and **移除所选粉丝**. Check names, batch count, and warnings. Focus starts on **取消**. **Cancel both previews.**
 
-- [ ] Open a 1-on-1 conversation at `https://api.weibo.com/chat*`; the export controls render without overlapping native buttons and follow the active Toolkit theme.
-- [ ] Export a short conversation; verify the downloaded `.md` filename includes the participant name/UID and matches the conversation history.
+## Private messages
 
-## 7. Backup & Restore (`Backup v4`)
+- [ ] Open a one-to-one chat at `https://api.weibo.com/chat*`. **导出 Markdown** matches the theme and leaves native buttons visible.
+- [ ] Export a short test chat. Check the participant name or UID in the filename and compare the Markdown with the conversation.
+- [ ] Start another export and switch chats while the toolkit reads messages. Reading stops and the new chat shows no result from the previous chat.
 
-- [ ] Click **Export Backup** to download a `v4` JSON file.
-- [ ] Click **Restore Backup**, select the exported file, and verify preview counts across all seven domains match current state (including explicit `null` domain indicators), then **Back (do not confirm)**.
+## Backup and restore
+
+- [ ] Select **导出备份**. Verify the account UID and backup version (v4) in the JSON file.
+- [ ] Open the file with **恢复备份**. Check snapshot and event counts, notes, removal records, presets, profile records, and the latest usage date against the JSON. Verify that empty sections are marked as empty.
+- [ ] Choose **← 返回**. Leave **确认完整替换** untouched.

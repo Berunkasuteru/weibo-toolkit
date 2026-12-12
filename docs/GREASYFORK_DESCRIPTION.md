@@ -1,35 +1,33 @@
 # Weibo Toolkit
 
-A local-first userscript toolkit for desktop web Weibo (`https://weibo.com/` and `https://api.weibo.com/chat*`). Once installed, a **Weibo Toolkit** button appears in the bottom-right corner of the page (in-page UI is in Chinese).
+Track who you follow and who follows you, keep private notes, and export chats on desktop Weibo. The interface is in Chinese.
 
-| Feature | Purpose |
-|---|---|
-| **Unified Updates** | Runs Friend Radar and Follower Snapshot sequentially from Home with two-stage progress and per-stage cancellation |
-| **Friend Notes** | Private hand-written notes and tags bound to stable UIDs, with direct UID lookup, profile panels, feed bookmarks, and CSV/Markdown export |
-| **Friend Radar** | Snapshots API-visible followings, diffs changes, filters and marks events, and exports Relationship Overview (CSV/Markdown) |
-| **Follower Snapshot & Hygiene** | Snapshots API-visible followers, tracks and exports follower events (CSV/Markdown), and filters locally by Friend Notes/tags, counts, verification, and dates |
-| **Follower Removal** | Removes selected followers singly or in confirmed batches (up to 200 per batch, ~3s spacing) with a searchable local removal log |
-| **PM Export** | Exports the active 1-on-1 conversation at `api.weibo.com/chat*` to a participant-labeled Markdown file |
-| **Browsing & Stepmeter** | Optional (default-off) feed/sidebar cleanup, promotion filtering, long-post auto-expand, profile visit counter, and local usage stats |
+## First steps
 
-All data stays in your browser's local userscript storage. There is no project server, telemetry, or cloud sync.
+1. Install this script with [Tampermonkey](https://www.tampermonkey.net/) or a compatible userscript manager.
+2. Sign in to [Weibo](https://weibo.com/) and refresh. Open **Weibo Toolkit** from the bottom-right corner or the userscript menu. Refresh again if you switch accounts.
+3. Select **一键全部更新** to save your first snapshots. Later scans show what changed. Weibo may return only part of a list, so a missing account alone cannot confirm an unfollow.
 
-## Quick Start
+Tested with Tampermonkey on desktop Chrome, Edge, Vivaldi, and Firefox. Mobile Safari, iPhone, and iPad are unsupported.
 
-1. Install Tampermonkey (or a compatible userscript manager) on a desktop browser (tested on Chrome, Edge, Vivaldi, and Firefox; Mobile Safari / iOS / iPadOS are not supported).
-2. Install this script, log in to `https://weibo.com/`, and refresh the page.
-3. Click the **Weibo Toolkit** button in the bottom-right corner (or open it from the userscript extension menu).
+## What you can do
 
-All page-modifying and usage-tracking preferences are **off by default**.
+- **关系雷达** and **粉丝变化** let you filter changes and export matching records as CSV or Markdown.
+- **友人档案** keeps notes and tags tied to account IDs even when names change. Look up a UID or show notes on profiles and in the feed.
+- **粉丝体检** filters followers locally by notes, tags, counts, and dates. Search the removal log and export matches as CSV.
+- **浏览体验** lets you hide sidebar cards and promoted posts, expand long posts, and track usage. All are off by default.
+- **导出 Markdown** saves the active one-to-one chat at `api.weibo.com/chat*`. Stay in the chat until the export finishes.
 
-## Safety & Data Boundaries
+## Before you remove followers
 
-- **Only Follower Removal modifies real Weibo state:** Every removal requires explicit confirmation, processes at most 200 selected accounts per batch with ~3-second spacing, skips mutual followings and accounts with Friend Notes during bulk selection, never retries automatically, and stops immediately on failure or uncertain outcome.
-- **API observation only:** Snapshots reflect only what Weibo's API returns at scan time. "Disappeared from visible list" records an API diff without inferring unfollow, block, closure, or API filtering.
-- **Full local backups (`Backup v4`):** Export a plain-text JSON backup before clearing browser data, switching devices, or reinstalling. `Backup v4` covers Friend Radar, Follower Snapshot, Friend Notes, Removal Log, Hygiene Presets, Usage Stats, and Profile Visits while remaining backward-compatible with `v1`–`v3` files. Update the script in place rather than reinstalling so local storage is preserved.
+**Review the names before confirming.** Removing followers is the only action that changes relationships on Weibo, and the toolkit cannot undo it.
 
-## Source & Feedback
+Bulk selection skips mutual follows in the snapshot and, when notes are readable, accounts with notes. Batches handle up to 200 accounts, wait about three seconds between requests, and stop on a failed or uncertain result without retrying.
 
-[GitHub Repository](https://github.com/Berunkasuteru/weibo-toolkit) · [Release Notes](https://github.com/Berunkasuteru/weibo-toolkit/releases) · [Issue Tracker](https://github.com/Berunkasuteru/weibo-toolkit/issues)
+## Your data
 
-License: [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/)
+Your userscript manager stores your records locally. Scans and chat exports read from Weibo. There is no toolkit server, telemetry, or cloud sync.
+
+Update in place to keep your data. Before reinstalling, clearing storage, or switching devices, use **导出备份**. Keep the plain-text JSON file private. **恢复备份** previews which records it will replace for the signed-in account.
+
+[Source](https://github.com/Berunkasuteru/weibo-toolkit) · [Release notes](https://github.com/Berunkasuteru/weibo-toolkit/releases) · [Report an issue](https://github.com/Berunkasuteru/weibo-toolkit/issues) · [MPL 2.0](https://www.mozilla.org/MPL/2.0/)
