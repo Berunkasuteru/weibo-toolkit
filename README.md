@@ -50,4 +50,4 @@ Use `node scripts/build-userscript.mjs --check` for a byte-for-byte comparison w
 
 ---
 
-[Release checklist](docs/RELEASE_CHECKLIST.md) · [Release archive](docs/releases/) · [Greasy Fork description](docs/GREASYFORK_DESCRIPTION.md) · [Mozilla Public License 2.0](LICENSE)
+[Release checklist](docs/RELEASE_CHECKLIST.md) · [Release archive](docs/releases/) · Greasy Fork ([English](docs/GREASYFORK_DESCRIPTION.md) / [简体中文](docs/GREASYFORK_DESCRIPTION.zh-CN.md)) · [Mozilla Public License 2.0](LICENSE)

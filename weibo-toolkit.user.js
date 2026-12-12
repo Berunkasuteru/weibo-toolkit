@@ -1,8 +1,10 @@
 // ==UserScript==
 // @name         Weibo Toolkit - Friend Radar
 // @namespace    local.weibo-toolkit
-// @version      0.14.1
+// @version      0.14.2
 // @description  Local-first Weibo toolkit with private friend notes, relationship tracking, follower tools, PM export, and optional page enhancements.
+// @name:zh-CN         Weibo Toolkit · 微博工具箱
+// @description:zh-CN  记录微博关注与粉丝变化，为好友添加私人备注和标签，筛选粉丝，导出单聊记录。支持页面净化，数据保存在本地。
 // @match        https://weibo.com/*
 // @match        https://api.weibo.com/chat*
 // @license      MPL-2.0
@@ -1002,7 +1004,7 @@
   const REQUEST_DELAY_MS = 750;
   const OBJECT_URL_REVOKE_DELAY_MS = 1000;
   const MAX_REQUESTS = 500;
-  const APP_VERSION = "0.14.1";
+  const APP_VERSION = "0.14.2";
   const SCHEMA_VERSION = 1;
   const STORAGE_PREFIX = "weiboToolkit.friendRadar.v1.";
   const FOLLOWER_SNAPSHOT_SCHEMA_VERSION = 1;
@@ -1119,6 +1121,11 @@
     "相册",
   ]);
   const CHANGELOG_BY_VERSION = Object.freeze({
+    "0.14.2": Object.freeze({
+      added: Object.freeze([
+        "为 Greasy Fork 提供简体中文脚本名称、简介和使用说明",
+      ]),
+    }),
     "0.14.1": Object.freeze({
       improved: Object.freeze([
         "调整面板标题、事件卡片字段和按钮文字的对齐，窄窗口下更新与回看按钮显示在说明下方",
