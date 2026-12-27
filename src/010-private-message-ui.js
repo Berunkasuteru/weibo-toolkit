@@ -56,6 +56,10 @@
     let root = null;
     let scheduled = false;
     let controlConversation = null;
+    // A write may finish while a different chat owns the shared toolbar.
+    // Retain only the affected account/conversation pair until its next export.
+    const failedWrites = new Set();
+    const conversationKey = (session) => session.ownerUid + "/" + session.participantUid;
 
     function setUi(mode, text) {
       if (!root) return;
@@ -63,6 +67,7 @@
       const status = root.querySelector("span");
       const checkpoint = root.querySelector(".wfr-pm-export-checkpoint");
       if (!button || !status || !checkpoint) return;
+      const active = document.activeElement;
       const disabled = mode === "disabled";
       const buttonText = mode === "running" ? "取消" : "导出 Markdown";
       const statusText = text || "";
@@ -74,9 +79,18 @@
       if (checkpoint.hidden !== (mode !== "checkpoint")) {
         checkpoint.hidden = mode !== "checkpoint";
       }
-      if (status.textContent !== statusText) status.textContent = statusText;
+      if (status.textContent !== statusText) {
+        status.textContent = statusText;
+        status.scrollLeft = 0;
+      }
       if (status.title !== statusText) status.title = statusText;
       if (root.dataset.mode !== mode) root.dataset.mode = mode;
+      if ((active === button && (disabled || button.hidden)) || (checkpoint.hidden && checkpoint.contains(active))) {
+        if (mode === "checkpoint") checkpoint.querySelector("button").focus();
+        else if (statusText) status.focus();
+      } else if (active === status && !disabled && !button.hidden && !statusText) {
+        button.focus();
+      }
     }
 
     function sameConversation(context, session) {
@@ -91,7 +105,8 @@
         return;
       }
       controlConversation = { ownerUid: context.ownerUid, participantUid: context.participantUid };
-      setUi("idle", sameConversation(context, statusContext) ? text : "");
+      const message = sameConversation(context, statusContext) ? text : "";
+      setUi("idle", message || (failedWrites.has(conversationKey(context)) ? failureText("FILE_WRITE_FAILED") : ""));
     }
 
     const privateMessagePickerWindow = resolveSaveFilePickerWindow;
@@ -123,6 +138,7 @@
         const status = document.createElement("span");
         status.className = "wfr-pm-export-status";
         status.setAttribute("role", "status");
+        status.setAttribute("tabindex", "0");
         status.setAttribute("aria-live", "polite");
         const checkpoint = document.createElement("div");
         checkpoint.className = "wfr-pm-export-checkpoint";
@@ -199,7 +215,8 @@
         clearTimeout(timer);
       }
       const contentType = response.headers.get("content-type") || "";
-      if (!response.ok) throw new Error(response.status === 401 ? "LOGIN_REQUIRED" : "HTTP_ERROR");
+      if (response.status === 401 || looksLikeLoginUrl(response.url)) throw new Error("LOGIN_REQUIRED");
+      if (!response.ok) throw new Error("HTTP_ERROR");
       if (!/(?:application|text)\/[^;]*json/i.test(contentType)) {
         throw new Error("UNEXPECTED_CONTENT_TYPE");
       }
@@ -328,16 +345,17 @@
     function downloadMarkdown(markdown, filename) {
       const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
       const objectUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = filename;
-      link.hidden = true;
-      document.body.append(link);
+      let link;
       try {
+        link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.hidden = true;
+        document.body.append(link);
         link.click();
       } finally {
-        link.remove();
         setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        link?.remove();
       }
     }
 
@@ -432,7 +450,7 @@
         CONVERSATION_CHANGED: "当前会话已切换，导出已停止",
         ACCOUNT_CHANGED: "登录账号发生变化，导出已停止",
         REQUEST_CEILING: "达到安全请求上限，未生成文件",
-        FILE_WRITE_FAILED: "导出已读取完成，但写入所选文件失败",
+        FILE_WRITE_FAILED: "写入失败，请检查所选文件",
         USER_CANCELLED: "已取消",
         AbortError: "已取消",
       };
@@ -440,6 +458,7 @@
     }
 
     async function startExport(context, options = {}) {
+      failedWrites.delete(conversationKey(context));
       const token = ++generation;
       const session = {
         ownerUid: context.ownerUid,
@@ -499,6 +518,7 @@
             ? "AbortError"
             : error?.message || error?.name;
         if (task?.token === token) {
+          if (code === "FILE_WRITE_FAILED") failedWrites.add(conversationKey(session));
           const visible = privateMessageConversationContext();
           const contextChanged = code === "ACCOUNT_CHANGED" || code === "CONVERSATION_CHANGED";
           setIdleUi(visible, contextChanged ? visible : session, failureText(code));
@@ -528,22 +548,26 @@
     const style = document.createElement("style");
     style.id = "wfr-pm-export-style";
     style.textContent = `
-      .wfr-pm-export-root { color-scheme: light; --wfr-pm-bg: #faf9f6; --wfr-pm-text: #1f2328; --wfr-pm-border: #dcdad2; --wfr-pm-hover-bg: #f0eee8; --wfr-pm-accent: #3d6b5e; --wfr-pm-muted: #656963; position: absolute; top: 10px; right: 58px; z-index: 20; display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; max-width: min(520px, calc(100% - 68px)); font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", system-ui, sans-serif; }
+      .wfr-pm-export-root { color-scheme: light; --wfr-pm-bg: #faf9f6; --wfr-pm-text: #1f2328; --wfr-pm-border: #dcdad2; --wfr-pm-hover-bg: #f0eee8; --wfr-pm-accent: #3d6b5e; --wfr-pm-muted: #656963; position: absolute; top: 10px; right: 58px; z-index: 20; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; max-width: min(520px, calc(100% - 68px)); font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", system-ui, sans-serif; }
       .wfr-pm-export-root.wfr-theme-dark { color-scheme: dark; --wfr-pm-bg: #1e2022; --wfr-pm-text: #e6e8eb; --wfr-pm-border: #383c40; --wfr-pm-hover-bg: #292d30; --wfr-pm-accent: #68a694; --wfr-pm-muted: #9aa0a6; }
       @media (prefers-color-scheme: dark) {
         .wfr-pm-export-root.wfr-theme-system { color-scheme: dark; --wfr-pm-bg: #1e2022; --wfr-pm-text: #e6e8eb; --wfr-pm-border: #383c40; --wfr-pm-hover-bg: #292d30; --wfr-pm-accent: #68a694; --wfr-pm-muted: #9aa0a6; }
       }
       .wfr-pm-export-button, .wfr-pm-export-choice { appearance: none; border: 1px solid var(--wfr-pm-border); border-radius: 8px; background: var(--wfr-pm-bg); color: var(--wfr-pm-text); font: inherit; font-weight: 500; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
-      .wfr-pm-export-button { padding: 5px 10px; }
+      .wfr-pm-export-button { padding: 5px 6px; white-space: nowrap; flex: none; }
       .wfr-pm-export-button:hover:not(:disabled), .wfr-pm-export-choice:hover:not(:disabled) { border-color: var(--wfr-pm-accent); background: var(--wfr-pm-hover-bg); color: var(--wfr-pm-accent); }
-      .wfr-pm-export-button:focus-visible, .wfr-pm-export-choice:focus-visible { outline: 2px solid var(--wfr-pm-accent); outline-offset: 2px; }
+      .wfr-pm-export-button:focus-visible, .wfr-pm-export-choice:focus-visible, .wfr-pm-export-status:focus-visible { outline: 2px solid var(--wfr-pm-accent); outline-offset: 2px; }
       .wfr-pm-export-button:disabled, .wfr-pm-export-choice:disabled { opacity: .55; cursor: default; }
       .wfr-pm-export-button[hidden] { display: none; }
-      .wfr-pm-export-status { max-width: min(260px, 100%); box-sizing: border-box; padding: 4px 8px; border: 1px solid var(--wfr-pm-border); border-radius: 8px; background: var(--wfr-pm-bg); color: var(--wfr-pm-muted); font: 11px/1.4 "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .wfr-pm-export-status { max-width: min(260px, 100%); box-sizing: border-box; padding: 4px; border: 1px solid var(--wfr-pm-border); border-radius: 8px; background: var(--wfr-pm-bg); color: var(--wfr-pm-muted); font: 11px/1.4 "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-variant-numeric: tabular-nums; white-space: nowrap; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
       .wfr-pm-export-status:empty { display: none; }
-      .wfr-pm-export-checkpoint { display: inline-flex; align-items: center; gap: 5px; }
+      .wfr-pm-export-checkpoint { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
       .wfr-pm-export-checkpoint[hidden] { display: none; }
       .wfr-pm-export-choice { padding: 4px 8px; }
+      .wfr-pm-export-choice:focus-visible { outline-offset: -2px; }
+      @media (prefers-reduced-motion: reduce) {
+        .wfr-pm-export-button, .wfr-pm-export-choice { transition: none; }
+      }
     `;
     document.head.append(style);
     ensureControl();

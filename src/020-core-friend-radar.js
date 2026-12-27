@@ -436,7 +436,8 @@
 
   const FAILURE_LABELS = Object.freeze({
     UID_UNAVAILABLE: "无法可靠识别当前登录账号。",
-    ACCOUNT_CHANGED_DURING_SCAN: "扫描期间登录账号发生变化。",
+    ACCOUNT_CHANGED_DURING_SCAN: "当前登录账号与本页不一致或已变化，请刷新微博后重试。",
+    SESSION_UNVERIFIED: "无法核实当前登录账号，请刷新微博并确认登录后重试。",
     STALE_SCAN: "扫描结果早于当前已保存快照。",
     RADAR_SCAN_CANCELLED: "读取已取消。",
     LOGIN_REQUIRED: "登录已失效，请重新登录。",
@@ -464,6 +465,7 @@
     Object.prototype.hasOwnProperty.call(value, key);
 
   let updateRunning = false;
+  let automaticUpdateOwnerUid = null;
   let radarCancelRequested = false;
   let followerUpdateRunning = false;
   let followerCancelRequested = false;
@@ -482,12 +484,17 @@
   let unseenManualAllResult = null;
   const lastManualUpdateByOwner = new Map();
   let followerRemovalInFlight = false;
+  let backupRestoreSelecting = false;
+  let backupRestoreRunning = false;
+  let usagePreviewOwnerUid = null;
+  let usageGeneration = 0;
 
   function anyRelationshipTaskBusy() {
     return (
       updateRunning ||
       followerUpdateRunning ||
       followerRemovalInFlight ||
+      backupRestoreRunning ||
       manualAllRun !== null
     );
   }
@@ -500,6 +507,7 @@
   let launcherLabel = null;
   let launcherBadge = null;
   let launcherStatusTimer = null;
+  let launcherStatusOwnerUid = null;
   let currentTheme = DEFAULT_THEME;
   let pageCleanupPreferences = null;
   let pagePreferenceStyleNode = null;
@@ -515,8 +523,6 @@
   let longPostObservedControls = new Set();
   let longPostClickedControlStates = new WeakMap();
   let profileExtrasObserver = null;
-  let profileExtrasObservedMain = null;
-  let profileExtrasObservedHost = null;
   let profileExtrasDiscoveryTimer = null;
   let profileExtrasDiscoveryCount = 0;
   let profileExtrasEnsureScheduled = false;
@@ -529,8 +535,7 @@
   let usageSessionOwnerUid = null;
   let usageSessionActiveSeconds = 0;
   let usageSessionPostIds = new Set();
-  let usagePendingActiveSeconds = 0;
-  let usagePendingPostIds = new Set();
+  let usagePending = { activeSeconds: 0, postIds: new Set() };
   let usageLastActivityMonotonic = Number.NEGATIVE_INFINITY;
   let usageLastHeartbeatMonotonic = null;
   let usageHeartbeatTimer = null;
@@ -619,6 +624,7 @@
   function shouldProtectPageUnload() {
     return Boolean(
       privateMessageExportInFlight ||
+        backupRestoreRunning ||
         followerRemovalInFlight ||
         anyFriendNoteEditorHasUnsavedChanges()
     );
@@ -644,12 +650,14 @@
   }
 
   const SCAN_REQUEST_TIMEOUT_MS = 30000;
+  const SESSION_HOME_URL = WEIBO_MAIN_ORIGIN + "/";
 
   // One read request for a scan, with a deadline that also covers reading the
   // body. A request that never settles would otherwise keep the running flag
   // set for the life of the page. cancelSignal, when given, ends the wait too;
   // the caller decides whether an aborted request was a cancellation.
   async function fetchScanPage(href, cancelSignal) {
+    const home = href === SESSION_HOME_URL;
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -677,9 +685,9 @@
         response = await fetch(href, {
           method: "GET",
           credentials: "same-origin",
-          headers: { Accept: "application/json" },
+          headers: { Accept: home ? "text/html" : "application/json" },
           cache: "no-store",
-          redirect: "follow",
+          redirect: home ? "manual" : "follow",
           signal: controller.signal,
         });
       } catch (error) {
@@ -694,6 +702,71 @@
       clearTimeout(timer);
       if (cancelSignal) cancelSignal.removeEventListener("abort", forwardCancel);
     }
+  }
+
+  // A loaded tab can keep A's $CONFIG after another tab signs in as B.
+  // Only read the desktop home page's guarded JSON assignment. Do not run
+  // scripts, load subresources or infer the viewer from a profile or list.
+  function sessionUidFromHome(html) {
+    let uid = null;
+    for (const [, script] of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
+      const config = /\btry\s*\{\s*window\.\$CONFIG\s*=\s*(\{[\s\S]*?\})\s*;\s*\}\s*catch\s*\(/g;
+      for (const [, literal] of script.matchAll(config)) {
+        if (uid !== null) return null;
+        let data;
+        try {
+          data = JSON.parse(literal);
+        } catch (_) {
+          return null;
+        }
+        if (!isPlainObject(data.user)) return null;
+        uid = normalizeStableUid(data.user.id);
+        if (uid === null ||
+            (hasOwn(data.user, "idstr") && normalizeStableUid(data.user.idstr) !== uid) ||
+            (hasOwn(data, "uid") && normalizeStableUid(data.uid) !== uid)) return null;
+      }
+    }
+    return uid;
+  }
+
+  async function verifySessionOwner(ownerUid, cancelSignal) {
+    const changed = { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_SCAN" };
+    const unverified = { ok: false, failureKind: "SESSION_UNVERIFIED" };
+    if (location.origin !== WEIBO_MAIN_ORIGIN) return unverified;
+    if (!isCurrentOwner(ownerUid)) return changed;
+    const fetched = await fetchScanPage(SESSION_HOME_URL, cancelSignal);
+    if (!fetched.ok) return fetched;
+    const { response, body } = fetched;
+    if (!response.ok || response.status !== 200 || response.redirected || response.url !== SESSION_HOME_URL ||
+        !/^text\/html(?:\s*;|$)/i.test(response.headers.get("content-type") || "")) return unverified;
+    const uid = sessionUidFromHome(body);
+    if (uid === null) return unverified;
+    return uid === ownerUid && isCurrentOwner(ownerUid) ? { ok: true } : changed;
+  }
+
+  // No session result is reused across scans or the two stages of "update
+  // all". Keep network reads outside the short snapshot write locks.
+  async function scanWithVerifiedSession(ownerUid, cancelKind, scan, {
+    isCancelled, cancelSignal: signal, beforeFirstRequest,
+  }) {
+    const cancelled = () => signal?.aborted || isCancelled?.();
+    const stopped = { ok: false, failureKind: cancelKind, requestsMade: 0 };
+    if (cancelled()) return stopped;
+    const before = await verifySessionOwner(ownerUid, signal);
+    if (cancelled()) return stopped;
+    if (!before.ok) return { ...before, requestsMade: 0 };
+    // A stale tab must not start the real owner's automatic scan cooldown.
+    if (beforeFirstRequest) {
+      const permission = beforeFirstRequest();
+      if (!permission.ok) return { ...permission, requestsMade: 0, failedPage: 1 };
+    }
+    const result = await scan();
+    if (!result.ok) return result;
+    const { requestsMade } = result;
+    if (cancelled()) return { ...stopped, requestsMade };
+    const after = await verifySessionOwner(ownerUid, signal);
+    if (cancelled()) return { ...stopped, requestsMade };
+    return after.ok ? result : { ...after, requestsMade };
   }
 
   function buildRequestUrl(ownerUid, page) {
@@ -841,13 +914,7 @@
     }
   }
 
-  async function scanFollowing(
-    ownerUid,
-    onProgress,
-    beforeFirstRequest,
-    isCancelled,
-    options = {}
-  ) {
+  async function scanFollowing(ownerUid, onProgress, isCancelled, options) {
     const recordsByUid = new Map();
     const seenNextCursors = new Set();
     const seenPaginationStates = new Set();
@@ -861,12 +928,6 @@
     for (let page = 1; page <= MAX_REQUESTS; page += 1) {
       if (typeof isCancelled === "function" && isCancelled()) {
         return { ok: false, failureKind: "RADAR_SCAN_CANCELLED", requestsMade };
-      }
-      if (requestsMade === 0 && typeof beforeFirstRequest === "function") {
-        const permission = beforeFirstRequest();
-        if (!permission.ok) {
-          return { ...permission, requestsMade: 0, failedPage: page };
-        }
       }
       if (requestsMade > 0) {
         await cancellableDelay(REQUEST_DELAY_MS, options.cancelSignal);
@@ -1231,6 +1292,32 @@
     }
   }
 
+  // Keep the existing automatic-update lock name so open tabs share it.
+  // Unlike short storage transactions, a scan can span many requests. Do
+  // not queue another scan or a restore behind a busy account.
+  function relationshipTaskLockName(ownerUid) {
+    return "weibo-toolkit-friend-radar-auto-" + ownerUid;
+  }
+
+  async function withRelationshipTaskLock(ownerUid, operation) {
+    if (!ownerUid) return { ok: false, failureKind: "UID_UNAVAILABLE" };
+    const locks = pageLockManager();
+    if (!locks) return stateLockUnavailable("LOCK_UNAVAILABLE");
+    try {
+      return await locks.request(relationshipTaskLockName(ownerUid),
+        { mode: "exclusive", ifAvailable: true }, (lock) => {
+          if (!lock) return { ok: false, failureKind: "UPDATE_ALREADY_RUNNING" };
+          if (!isCurrentOwner(ownerUid)) {
+            return { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_SCAN", reason: "OWNER_UID_MISMATCH" };
+          }
+          return operation();
+        }
+      );
+    } catch (error) {
+      return stateLockUnavailable("LOCK_REQUEST_FAILED", error);
+    }
+  }
+
   async function withFriendRadarStateLock(ownerUid, transaction) {
     return await withExclusiveStateLock(
       FRIEND_RADAR_STATE_LOCK_PREFIX + ownerUid,
@@ -1238,33 +1325,20 @@
     );
   }
 
-  // Unlocked helper: callers must already hold the Friend Radar state lock. It
-  // writes exact bytes (or restores absence) so a rollback reproduces the prior
-  // value rather than a re-serialization of it.
-  function writeFriendRadarRaw(ownerUid, raw) {
-    const key = storageKey(ownerUid);
+  // Callers hold the corresponding state lock. A manager can silently
+  // discard writes, so compare the readback with both the old and new value.
+  function persistRelationshipState(key, state, expectedRaw) {
     try {
-      if (raw === null) {
-        GM_deleteValue(key);
-        return GM_getValue(key, null) === null;
-      }
-      GM_setValue(key, raw);
-      return GM_getValue(key, null) === raw;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function persistState(ownerUid, state) {
-    const key = storageKey(ownerUid);
-    const serialized = JSON.stringify(state);
-    try {
-      GM_setValue(key, serialized);
-      const verified = GM_getValue(key, null);
-      if (verified !== serialized) {
+      const serialized = JSON.stringify(state);
+      if (GM_getValue(key, null) !== expectedRaw) {
         return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
       }
-      return { ok: true };
+      GM_setValue(key, serialized);
+      const verified = GM_getValue(key, null);
+      if (verified === serialized) return { ok: true };
+      return verified === expectedRaw
+        ? { ok: false, failureKind: "PERSISTENCE_ERROR", unchanged: true }
+        : { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
     } catch (error) {
       return {
         ok: false,
@@ -1273,6 +1347,10 @@
         rollbackSucceeded: false,
       };
     }
+  }
+
+  function persistState(ownerUid, state, expectedRaw) {
+    return persistRelationshipState(storageKey(ownerUid), state, expectedRaw);
   }
 
   function snapshotMap(snapshot) {
@@ -1498,19 +1576,12 @@
     if (!baseline.ok) return baseline;
     const scanStartSnapshot = JSON.stringify(baseline.state.latestSnapshot);
 
-    const scan = await scanFollowing(
-      uidResult.uid,
-      onProgress,
-      beforeFirstRequest,
-      isCancelled,
-      options
+    const scan = await scanWithVerifiedSession(
+      uidResult.uid, "RADAR_SCAN_CANCELLED",
+      () => scanFollowing(uidResult.uid, onProgress, isCancelled, options),
+      { isCancelled, cancelSignal: options.cancelSignal, beforeFirstRequest }
     );
     if (!scan.ok) return scan;
-
-    const currentUid = determineCurrentUid();
-    if (!currentUid.ok || currentUid.uid !== uidResult.uid) {
-      return { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_SCAN" };
-    }
 
     // The scan is finished before the lock is taken. Everything below is a short
     // local transaction over state read inside the lock. A snapshot that is no
@@ -1525,6 +1596,9 @@
             failureKind: "RADAR_SCAN_CANCELLED",
             requestsMade: scan.requestsMade,
           };
+        }
+        if (!isCurrentOwner(uidResult.uid)) {
+          return { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_SCAN" };
         }
         const loaded = loadState(uidResult.uid);
         if (!loaded.ok) return loaded;
@@ -1546,13 +1620,14 @@
         );
         if (!prepared.ok) return prepared;
 
-        const persisted = persistState(uidResult.uid, prepared.state);
+        const persisted = persistState(uidResult.uid, prepared.state, loaded.raw);
         if (!persisted.ok) return persisted;
         return { ok: true, prepared };
       }
     );
     if (!committed.ok) return committed;
     const prepared = committed.prepared;
+    if (activeProfileContext) setTimeout(() => refreshActiveProfile(uidResult.uid), 0);
 
     return {
       ok: true,

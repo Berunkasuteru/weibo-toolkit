@@ -135,7 +135,45 @@ function openPrivateMessagePage(participantNameText = "测试会话", { pickerWa
   };
 }
 
+async function delayedWriteStatus() {
+  let fail;
+  const view = openPrivateMessagePage("会话", { writeWait: new Promise((_, reject) => { fail = reject; }) });
+  const status = view.root.querySelector("span");
+  await view.root.querySelector("button").click();
+  view.pending().resolve({ ok: true, status: 200, headers: { get: () => "application/json" },
+    text: async () => JSON.stringify({ direct_messages: [] }) });
+  await tick();
+  view.setText(view.participant, "3003");
+  view.flushFrames();
+  fail(new Error("simulated file failure"));
+  await tick();
+  view.flushFrames();
+  assert(!status.textContent && !view.listeners.has("beforeunload"), "a different conversation sees no private status");
+  status.scrollLeft = 48;
+  view.setText(view.participant, "2001");
+  view.flushFrames();
+  assert(status.textContent.startsWith("写入失败") && status.textContent.includes("所选文件") && status.scrollLeft === 0,
+    "a delayed write failure is shown from its first character in the originating chat");
+  view.setText(view.owner, "9001");
+  view.flushFrames();
+  assert(!status.textContent, "matching participant alone cannot disclose a write failure");
+}
+
+async function redirectedLogin() {
+  const view = openPrivateMessagePage();
+  await view.root.querySelector("button").click();
+  view.pending().resolve({
+    ok: true, status: 200, url: "https://passport.weibo.com/login", headers: { get: () => "text/html" },
+    text: async () => "<html>login</html>",
+  });
+  await tick();
+  assert(view.root.querySelector("span").textContent.includes("登录状态异常") && !view.written.length,
+    "a redirected login response is reported without writing a file");
+}
+
 (async () => {
+  await delayedWriteStatus();
+  await redirectedLogin();
   const direct = openPrivateMessagePage();
   assert(!direct.root.querySelector("button").disabled,
     "an ordinary chat with the current header control and no legacy avatar class can export");
@@ -204,10 +242,13 @@ function openPrivateMessagePage(participantNameText = "测试会话", { pickerWa
     const writing = openPrivateMessagePage("写入中的会话", { writeWait });
     const writingButton = writing.root.querySelector("button");
     const status = writing.root.querySelector("span");
+    writingButton.focus();
     await writingButton.click();
     writing.pending().resolve({ ok: true, headers: { get: () => "application/json" },
       text: async () => JSON.stringify({ direct_messages: [] }) });
     await tick();
+    assert(status.getAttribute("tabindex") === "0" && writing.document.activeElement === status,
+      "a disabled export action transfers keyboard focus to the scrollable status");
     assert(writingButton.disabled && writing.listeners.has("beforeunload"),
       "the final write keeps its unload guard and offers no ineffective cancel action");
 

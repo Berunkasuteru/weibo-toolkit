@@ -1,4 +1,45 @@
 
+  // The parsed file is private to validation. Keep the order and values of
+  // known fields but never persist arbitrary nested data from an imported file.
+  function keepBackupFields(record, fields) {
+    for (const key of Object.keys(record)) {
+      if (!fields.includes(key)) delete record[key];
+    }
+  }
+
+  function trimBackupRelationshipState(state, follower) {
+    keepBackupFields(state, ["schemaVersion", "ownerUid", "latestSnapshot", "events"]);
+    for (const event of state.events) {
+      if (follower) {
+        keepBackupFields(event, ["id", "type", "uid", "observedAt", "displayName"]);
+      } else {
+        keepBackupFields(event, ["id", "type", "detectedAt", "subjectUid", "displayName", "read", "previous", "current"]);
+        const field = event.type === EVENT.SCREEN_NAME_CHANGED ? "screenName"
+          : event.type === EVENT.FOLLOW_ME_LOST || event.type === EVENT.FOLLOW_ME_GAINED ? "followsMe" : "visible";
+        keepBackupFields(event.previous, [field]);
+        keepBackupFields(event.current, [field]);
+      }
+    }
+    const snapshot = state.latestSnapshot;
+    if (!snapshot) return;
+    if (follower) {
+      keepBackupFields(snapshot, [
+        "schemaVersion", "ownerUid", "capturedAt", "completion", "pageSizeRequested", "dataPagesRead",
+        "terminalVerificationRequests", "requestsMade", "rawRecordCount", "uniqueRecordCount",
+        "crossPageDuplicateCount", "hasFilteredFansState", "sinkStrategyState", "filteredVisibilityObserved",
+        "optionalMetadataConflictObserved", "totalNumber", "displayTotalNumber", "followersCount", "terminalEvidence", "records",
+      ]);
+      keepBackupFields(snapshot.terminalEvidence, ["page", "recordCount", "previousCursor", "nextCursor", "nextPage"]);
+    } else {
+      keepBackupFields(snapshot, ["capturedAt", "reportedTotal", "visibleCount", "unresolvedRelationCount", "records"]);
+    }
+    const fields = follower
+      ? ["uid", "screenName", "ownerFollowing", "followMe", "followersCount", "friendsCount", "statusesCount",
+        "createdAt", "verified", "verifiedType", "sourceText", "optionalMetadataConflict"]
+      : ["uid", "screenName", "following", "followsMe", "remark"];
+    for (const record of snapshot.records) keepBackupFields(record, fields);
+  }
+
   function validateBackupText(text, currentOwnerUid) {
     let backup;
     try {
@@ -203,6 +244,27 @@
       profileVisits = backup.profileVisits;
     }
 
+    trimBackupRelationshipState(backup.state, false);
+    if (followerState) trimBackupRelationshipState(followerState, true);
+    if (friendNotesState) {
+      keepBackupFields(friendNotesState, ["schemaVersion", "ownerUid", "notes"]);
+      for (const note of Object.values(friendNotesState.notes)) {
+        keepBackupFields(note, ["note", "tags", "createdAt", "updatedAt"]);
+      }
+    }
+    if (followerRemovalLog) {
+      keepBackupFields(followerRemovalLog, ["schemaVersion", "ownerUid", "entries"]);
+      for (const entry of followerRemovalLog.entries) keepBackupFields(entry, ["uid", "screenName", "removedAt"]);
+    }
+    if (usageState) {
+      keepBackupFields(usageState, ["version", "currentDay", "days"]);
+      keepBackupFields(usageState.currentDay, ["date", "activeSeconds", "uniquePostIds"]);
+      for (const day of Object.values(usageState.days)) keepBackupFields(day, ["activeSeconds", "uniquePosts"]);
+    }
+    if (profileVisits) {
+      for (const visit of Object.values(profileVisits)) keepBackupFields(visit, ["count", "lastVisitedAt"]);
+    }
+
     return {
       ok: true,
       backupVersion: backup.backupVersion,
@@ -212,12 +274,8 @@
       stateSerialized: JSON.stringify(backup.state),
       followerCovered,
       followerState,
-      followerStateSerialized:
-        followerState === null ? null : JSON.stringify(followerState),
       friendNotesCovered,
       friendNotesState,
-      friendNotesSerialized:
-        friendNotesState === null ? null : JSON.stringify(friendNotesState),
       v4DomainsCovered,
       followerRemovalLog,
       followerHygienePresets,
@@ -255,25 +313,24 @@
     });
   }
 
-  // Writes the follower half of a v2 restore. It runs inside the owner-scoped
-  // follower state lock, reads the current value there, and writes exactly what
-  // the backup represents: the stored state, or nothing at all when the backup
-  // explicitly recorded that no durable follower state existed.
-  // Reads the exact follower bytes the user is about to review. Absence is a
-  // real reviewed value, so it is represented as null rather than as a failure.
-  function currentFollowerRestoreToken(ownerUid) {
-    try {
-      const raw = GM_getValue(followerStorageKey(ownerUid), null);
-      return { ok: true, raw: typeof raw === "string" ? raw : null };
-    } catch (error) {
-      return {
-        ok: false,
-        failureKind: "STORAGE_ERROR",
-        reason: "FOLLOWER_STATE_UNREADABLE",
-        errorName: error && error.name ? String(error.name) : "Error",
-      };
-    }
-  }
+  // Damaged values have to survive rollback, including their storage type.
+  const RADAR_RESTORE = Object.freeze({
+    storageKey,
+    withLock: withFriendRadarStateLock,
+    unreadableReason: "STATE_UNREADABLE",
+  });
+  const FOLLOWER_RESTORE = Object.freeze({
+    key: "followerState",
+    storageKey: followerStorageKey,
+    withLock: withFollowerStateLock,
+    unreadableReason: "FOLLOWER_STATE_UNREADABLE",
+  });
+  const NOTES_RESTORE = Object.freeze({
+    key: "friendNotesState",
+    storageKey: friendNotesStorageKey,
+    withLock: withFriendNotesLock,
+    unreadableReason: "FRIEND_NOTES_UNREADABLE",
+  });
 
   // Reads the exact Friend Radar bytes a restore may replace. Unlike loadState
   // it does not require them to be valid: a restore the user confirmed is the
@@ -299,184 +356,28 @@
     return { ok: true, raw };
   }
 
-  // Called only after a follower mutator was already attempted. A thrown write,
-  // a thrown delete or a failed verification does not prove the effect did not
-  // land, so one bounded re-read inside the still-held lock is used solely to
-  // prove non-mutation. It never upgrades a failed attempt to success and never
-  // retries the mutation.
-  function classifyAttemptedFollowerMutation(key, expectedRaw, failure) {
-    let observedRaw;
-    try {
-      observedRaw = GM_getValue(key, null);
-    } catch (_) {
-      return { ...failure, ok: false, mutationAttempted: true, outcomeUnknown: true };
-    }
-    const normalized = typeof observedRaw === "string" ? observedRaw : null;
-    if (normalized === expectedRaw) {
-      return { ...failure, ok: false, mutationAttempted: true, outcomeUnknown: false };
-    }
-    return { ...failure, ok: false, mutationAttempted: true, outcomeUnknown: true };
-  }
-
-  // The follower half obeys the same preview-time concurrency principle as the
-  // Friend Radar half: the bytes the user reviewed must still be the stored ones.
-  // The expected value is the preview token, never a read taken immediately
-  // before the write, which would always agree with itself.
-  async function restoreFollowerStateFromBackup(
-    ownerUid,
-    followerState,
-    expectedFollowerRaw
-  ) {
-    return await withFollowerStateLock(ownerUid, async () => {
-      const key = followerStorageKey(ownerUid);
-      let currentRaw;
-      try {
-        currentRaw = GM_getValue(key, null);
-      } catch (error) {
-        return {
-          ok: false,
-          mutationAttempted: false,
-          failureKind: "STORAGE_ERROR",
-          reason: "FOLLOWER_STATE_UNREADABLE",
-          errorName: error && error.name ? String(error.name) : "Error",
-        };
-      }
-      const normalizedCurrent = typeof currentRaw === "string" ? currentRaw : null;
-      if (normalizedCurrent !== expectedFollowerRaw) {
-        return {
-          ok: false,
-          mutationAttempted: false,
-          failureKind: "CONCURRENT_MODIFICATION",
-        };
-      }
-      if (followerState === null) {
-        try {
-          GM_deleteValue(key);
-          if (GM_getValue(key, null) !== null) {
-            return classifyAttemptedFollowerMutation(key, expectedFollowerRaw, {
-              failureKind: "CONCURRENT_MODIFICATION",
-            });
-          }
-          return { ok: true, mutationAttempted: true };
-        } catch (error) {
-          return classifyAttemptedFollowerMutation(key, expectedFollowerRaw, {
-            failureKind: "PERSISTENCE_ERROR",
-            errorName: error && error.name ? String(error.name) : "Error",
-          });
-        }
-      }
-      const persisted = persistFollowerState(
-        ownerUid,
-        followerState,
-        expectedFollowerRaw
-      );
-      if (persisted.ok) return { ok: true, mutationAttempted: true };
-      return classifyAttemptedFollowerMutation(key, expectedFollowerRaw, persisted);
-    });
-  }
-
-  // Two durable module states are replaced, so the write order is fixed: Friend
-  // Radar first with its existing compare-and-verify persistence, then the
-  // follower state inside its own short lock. Nothing else is held while that
-  // lock is taken, and no lock is held while the user is deciding, so no cycle
-  // is possible. If the follower half fails, the Friend Radar half is put back.
-  function restoreStateUncertain(followerFailureKind) {
-    const result = {
+  // Rolling back an unverified mutation could overwrite a concurrent edit.
+  function restoreStateUncertain() {
+    return {
       ok: false,
       failureKind: "BACKUP_RESTORE_ERROR",
       reason: "RESTORE_STATE_UNCERTAIN",
       rollbackSucceeded: false,
     };
-    if (followerFailureKind) result.followerFailureKind = followerFailureKind;
-    return result;
   }
 
   // Reads the exact Friend Notes bytes the user is about to review. Like the
   // follower token, absence is a real reviewed value. The bytes are not required
   // to be valid: a restore the user confirmed is also the way out of a damaged
   // local value, and the preview says so when that is what will be replaced.
-  function currentFriendNotesRestoreToken(ownerUid) {
-    try {
-      const raw = GM_getValue(friendNotesStorageKey(ownerUid), null);
-      return { ok: true, raw: typeof raw === "string" ? raw : null };
-    } catch (error) {
-      return {
-        ok: false,
-        failureKind: "STORAGE_ERROR",
-        reason: "FRIEND_NOTES_UNREADABLE",
-        errorName: error && error.name ? String(error.name) : "Error",
-      };
-    }
-  }
-
-  // Runs before the first restore write. Notes are the module most likely to be
-  // edited in another tab while the preview is open, so that case is refused
-  // here, with nothing written, instead of being discovered after two other
-  // modules were already replaced. The check inside the final write below stays
-  // authoritative; this one only keeps the common case free of rollbacks.
   async function friendNotesUnchangedSincePreview(ownerUid, expectedRaw) {
-    return await withFriendNotesLock(ownerUid, async () => {
-      const token = currentFriendNotesRestoreToken(ownerUid);
-      if (!token.ok) return token;
-      return token.raw === expectedRaw
+    return withFriendNotesLock(ownerUid, () => {
+      const current = readRestoreDomain(NOTES_RESTORE, ownerUid);
+      if (!current.ok) return current;
+      return current.token === restoreValueToken(NOTES_RESTORE, expectedRaw)
         ? { ok: true }
-        : {
-            ok: false,
-            failureKind: "BACKUP_RESTORE_ERROR",
-            reason: "FRIEND_NOTES_CHANGED_SINCE_PREVIEW",
-          };
+        : { ok: false, failureKind: "BACKUP_RESTORE_ERROR", reason: "FRIEND_NOTES_CHANGED_SINCE_PREVIEW" };
     });
-  }
-
-  // Writes the Friend Notes third of a v3 restore inside its own lock: the
-  // stored state, or nothing at all when the backup recorded that none existed.
-  // The expected value is the preview token, never a read taken just before the
-  // write.
-  async function restoreFriendNotesFromBackup(
-    ownerUid,
-    serialized,
-    expectedRaw
-  ) {
-    return await withFriendNotesLock(ownerUid, async () => {
-      const token = currentFriendNotesRestoreToken(ownerUid);
-      if (!token.ok) return { ...token, mutationAttempted: false };
-      if (token.raw !== expectedRaw) {
-        return {
-          ok: false,
-          mutationAttempted: false,
-          failureKind: "CONCURRENT_MODIFICATION",
-        };
-      }
-      const written = writeFriendNotesRaw(ownerUid, serialized, expectedRaw);
-      return written.ok ? { ok: true, mutationAttempted: true } : written;
-    });
-  }
-
-  // Undoes this restore's follower write, and only this restore's write, under
-  // the same rule as the Friend Radar rollback below: bytes another tab has
-  // committed since are left alone and reported, never overwritten.
-  async function rollbackFollowerRestore(ownerUid, restoredRaw, preRestoreRaw) {
-    const outcome = await withFollowerStateLock(ownerUid, async () => {
-      const key = followerStorageKey(ownerUid);
-      try {
-        const currentRaw = GM_getValue(key, null);
-        if ((typeof currentRaw === "string" ? currentRaw : null) !== restoredRaw) {
-          return { reason: "RESTORE_CONCURRENT_STATE_CHANGED" };
-        }
-        if (preRestoreRaw === null) GM_deleteValue(key);
-        else GM_setValue(key, preRestoreRaw);
-        const verified = GM_getValue(key, null);
-        return (typeof verified === "string" ? verified : null) === preRestoreRaw
-          ? { reason: "ROLLED_BACK" }
-          : { reason: "RESTORE_STATE_UNCERTAIN" };
-      } catch (_) {
-        return { reason: "RESTORE_STATE_UNCERTAIN" };
-      }
-    });
-    if (outcome && outcome.failureKind === "STATE_LOCK_UNAVAILABLE") {
-      return { reason: "RESTORE_STATE_UNCERTAIN" };
-    }
-    return outcome;
   }
 
   const V4_RESTORE_DOMAIN_SPECS = Object.freeze([
@@ -501,14 +402,6 @@
       unreadableReason: "FOLLOWER_HYGIENE_PRESETS_UNREADABLE",
     }),
     Object.freeze({
-      key: "usageState",
-      label: "微博使用统计",
-      storageKey: usageStorageKey,
-      withLock: withUsageStateLock,
-      isRawObject: false,
-      unreadableReason: "USAGE_STATE_UNREADABLE",
-    }),
-    Object.freeze({
       key: "profileVisits",
       label: "主页访问记录",
       storageKey: profileVisitStorageKey,
@@ -516,9 +409,19 @@
       isRawObject: true,
       unreadableReason: "PROFILE_VISITS_UNREADABLE",
     }),
+    // Once this replacement invalidates other tabs' counters there must
+    // be no later domain whose failure would require a meter rollback.
+    Object.freeze({
+      key: "usageState",
+      label: "微博使用统计",
+      storageKey: usageStorageKey,
+      withLock: withUsageStateLock,
+      isRawObject: false,
+      unreadableReason: "USAGE_STATE_UNREADABLE",
+    }),
   ]);
 
-  function v4TokenFromRawValue(spec, rawValue) {
+  function restoreValueToken(spec, rawValue) {
     if (rawValue === null || typeof rawValue === "undefined") {
       return null;
     }
@@ -532,7 +435,7 @@
       : "bad:" + typeof rawValue + ":" + JSON.stringify(rawValue);
   }
 
-  function encodeV4BackupTarget(spec, backupValue) {
+  function encodeBackupTarget(spec, backupValue) {
     if (backupValue === null) {
       return { isDelete: true, storedValue: null, token: null };
     }
@@ -552,14 +455,14 @@
     };
   }
 
-  function readV4DomainToken(spec, ownerUid) {
+  function readRestoreDomain(spec, ownerUid) {
     try {
       const rawValue = GM_getValue(spec.storageKey(ownerUid), null);
       return {
         ok: true,
         rawValue:
           rawValue === null || typeof rawValue === "undefined" ? null : rawValue,
-        token: v4TokenFromRawValue(spec, rawValue),
+        token: restoreValueToken(spec, rawValue),
       };
     } catch (error) {
       return {
@@ -574,15 +477,15 @@
   function readV4RestorePreviewTokens(ownerUid) {
     const tokens = {};
     for (const spec of V4_RESTORE_DOMAIN_SPECS) {
-      const read = readV4DomainToken(spec, ownerUid);
+      const read = readRestoreDomain(spec, ownerUid);
       if (!read.ok) return read;
       tokens[spec.key] = read.token;
     }
     return { ok: true, tokens };
   }
 
-  function classifyAttemptedV4Mutation(spec, ownerUid, expectedToken, failure) {
-    const observed = readV4DomainToken(spec, ownerUid);
+  function classifyRestoreMutation(spec, ownerUid, expectedToken, failure) {
+    const observed = readRestoreDomain(spec, ownerUid);
     if (!observed.ok) {
       return {
         ...failure,
@@ -607,15 +510,18 @@
     };
   }
 
-  async function restoreSingleV4Domain(
+  async function restoreSingleDomain(
     ownerUid,
     spec,
     backupValue,
     expectedToken
   ) {
-    const target = encodeV4BackupTarget(spec, backupValue);
+    const target = encodeBackupTarget(spec, backupValue);
     const result = await spec.withLock(ownerUid, async () => {
-      const current = readV4DomainToken(spec, ownerUid);
+      if (!isCurrentOwner(ownerUid)) {
+        return { ok: false, mutationAttempted: false, failureKind: "OWNER_UID_MISMATCH" };
+      }
+      const current = readRestoreDomain(spec, ownerUid);
       if (!current.ok) {
         return { ...current, mutationAttempted: false, outcomeUnknown: false };
       }
@@ -629,13 +535,19 @@
       }
       const key = spec.storageKey(ownerUid);
       try {
-        if (target.isDelete) GM_deleteValue(key);
-        else GM_setValue(key, target.storedValue);
-        const after = readV4DomainToken(spec, ownerUid);
-        if (!after.ok || after.token !== target.token) {
-          return classifyAttemptedV4Mutation(spec, ownerUid, expectedToken, {
-            failureKind: after.ok ? "CONCURRENT_MODIFICATION" : after.failureKind,
-          });
+        if (spec.key === "usageState") {
+          const replaced = replaceUsageRaw(ownerUid, target.storedValue, current.rawValue);
+          if (!replaced.ok) return replaced;
+        } else {
+          if (target.isDelete) GM_deleteValue(key);
+          else GM_setValue(key, target.storedValue);
+          const after = readRestoreDomain(spec, ownerUid);
+          if (!after.ok || after.token !== target.token) {
+            const failureKind = after.token === expectedToken ? "PERSISTENCE_ERROR" : "CONCURRENT_MODIFICATION";
+            return classifyRestoreMutation(spec, ownerUid, expectedToken, {
+              failureKind: after.ok ? failureKind : after.failureKind,
+            });
+          }
         }
         return {
           ok: true,
@@ -644,7 +556,7 @@
           restoredToken: target.token,
         };
       } catch (error) {
-        return classifyAttemptedV4Mutation(spec, ownerUid, expectedToken, {
+        return classifyRestoreMutation(spec, ownerUid, expectedToken, {
           failureKind: "PERSISTENCE_ERROR",
           errorName: error && error.name ? String(error.name) : "Error",
         });
@@ -653,11 +565,11 @@
     return result;
   }
 
-  async function rollbackSingleV4Domain(ownerUid, committed) {
+  async function rollbackSingleDomain(ownerUid, committed) {
     const { spec, preRawValue, preToken, restoredToken } = committed;
     const outcome = await spec.withLock(ownerUid, async () => {
       const key = spec.storageKey(ownerUid);
-      const current = readV4DomainToken(spec, ownerUid);
+      const current = readRestoreDomain(spec, ownerUid);
       if (!current.ok) return { reason: "RESTORE_STATE_UNCERTAIN" };
       if (current.token !== restoredToken) {
         return { reason: "RESTORE_CONCURRENT_STATE_CHANGED" };
@@ -665,7 +577,7 @@
       try {
         if (preRawValue === null) GM_deleteValue(key);
         else GM_setValue(key, preRawValue);
-        const after = readV4DomainToken(spec, ownerUid);
+        const after = readRestoreDomain(spec, ownerUid);
         return after.ok && after.token === preToken
           ? { reason: "ROLLED_BACK" }
           : { reason: "RESTORE_STATE_UNCERTAIN" };
@@ -679,202 +591,63 @@
     return outcome;
   }
 
-  async function rollbackFriendNotesRestore(
-    ownerUid,
-    restoredRaw,
-    preRestoreRaw
-  ) {
-    const outcome = await withFriendNotesLock(ownerUid, async () => {
-      const token = currentFriendNotesRestoreToken(ownerUid);
-      if (!token.ok) return { reason: "RESTORE_STATE_UNCERTAIN" };
-      if (token.raw !== restoredRaw) {
-        return { reason: "RESTORE_CONCURRENT_STATE_CHANGED" };
-      }
-      const written = writeFriendNotesRaw(ownerUid, preRestoreRaw, restoredRaw);
-      return written.ok
-        ? { reason: "ROLLED_BACK" }
-        : { reason: "RESTORE_STATE_UNCERTAIN" };
+  // Each short domain lock is released before taking the next. Recheck the
+  // entire write set at the end: other tabs can still edit individual domains.
+  function storedValuesMatch(ownerUid, committed, tokenField) {
+    return committed.every((entry) => {
+      const current = readRestoreDomain(entry.spec, ownerUid);
+      return current.ok && current.token === entry[tokenField];
     });
-    if (outcome && outcome.failureKind === "STATE_LOCK_UNAVAILABLE") {
-      return { reason: "RESTORE_STATE_UNCERTAIN" };
-    }
-    return outcome;
   }
 
-  async function finishV4DomainsRestore(
-    validated,
-    initial,
-    expectedFollowerRaw,
-    expectedFriendNotesRaw,
-    expectedV4Tokens
-  ) {
-    const committedV4 = [];
-    let failedSpec = null;
-    let domainFailure = null;
-    for (const spec of V4_RESTORE_DOMAIN_SPECS) {
-      const expectedToken = hasOwn(expectedV4Tokens, spec.key)
-        ? expectedV4Tokens[spec.key]
-        : undefined;
-      if (expectedToken === undefined) {
-        failedSpec = spec;
-        domainFailure = {
-          ok: false,
-          failureKind: "BACKUP_RESTORE_ERROR",
-          reason: "V4_PREVIEW_TOKENS_MISSING",
-          outcomeUnknown: false,
-        };
-        break;
-      }
-      const write = await restoreSingleV4Domain(
-        validated.ownerUid,
-        spec,
-        validated[spec.key],
-        expectedToken
-      );
-      if (!write.ok) {
-        failedSpec = spec;
-        domainFailure = write;
-        break;
-      }
-      committedV4.push({ spec, ...write });
+  async function undoBackupWrites(ownerUid, committed, failedSpec, failure) {
+    const kind = failure.failureKind || "UNKNOWN_FAILURE";
+    const details = failedSpec === FOLLOWER_RESTORE
+      ? { followerFailureKind: kind }
+      : failedSpec === NOTES_RESTORE
+        ? { friendNotesFailureKind: kind }
+        : { v4Domain: failedSpec.key, v4FailureKind: kind };
+    // A write that may have landed must not trigger a rollback which assumes
+    // it did not land. Never overwrite a newer edit to make a restore atomic.
+    if (failure.outcomeUnknown) return { ...restoreStateUncertain(), ...details };
+    let partial = false;
+    let uncertain = false;
+    for (let i = committed.length - 1; i >= 0; i -= 1) {
+      const result = await rollbackSingleDomain(ownerUid, committed[i]);
+      if (result.reason === "RESTORE_CONCURRENT_STATE_CHANGED") partial = true;
+      else if (result.reason !== "ROLLED_BACK") uncertain = true;
     }
-    if (domainFailure === null) {
-      reloadUsageStateAfterRestore(validated.ownerUid);
-      return {
-        ok: true,
-        state: initial.state,
-        followerRestored: true,
-        friendNotesRestored: true,
-        v4DomainsRestored: true,
-      };
+    if (uncertain || (!partial && !storedValuesMatch(ownerUid, committed, "preToken"))) {
+      return { ...restoreStateUncertain(), ...details };
     }
-    const v4FailureKind =
-      domainFailure.failureKind || domainFailure.reason || "UNKNOWN_FAILURE";
-    if (domainFailure.outcomeUnknown === true) {
-      return {
-        ...restoreStateUncertain(null),
-        v4Domain: failedSpec ? failedSpec.key : null,
-        v4FailureKind,
-      };
+    let reason;
+    if (failedSpec === FOLLOWER_RESTORE) {
+      reason = partial ? "RESTORE_CONCURRENT_STATE_CHANGED" : "FOLLOWER_RESTORE_FAILED_ROLLED_BACK";
+    } else if (failedSpec === NOTES_RESTORE) {
+      reason = partial ? "FRIEND_NOTES_RESTORE_FAILED_PARTIAL" : "FRIEND_NOTES_RESTORE_FAILED_ROLLED_BACK";
+    } else {
+      reason = partial ? "V4_DOMAIN_RESTORE_FAILED_PARTIAL" : "V4_DOMAIN_RESTORE_FAILED_ROLLED_BACK";
     }
-
-    const rollbackResults = [];
-    for (let index = committedV4.length - 1; index >= 0; index -= 1) {
-      rollbackResults.push(
-        await rollbackSingleV4Domain(validated.ownerUid, committedV4[index])
-      );
-    }
-    rollbackResults.push(
-      await rollbackFriendNotesRestore(
-        validated.ownerUid,
-        validated.friendNotesSerialized,
-        expectedFriendNotesRaw
-      )
-    );
-    rollbackResults.push(
-      await rollbackFollowerRestore(
-        validated.ownerUid,
-        validated.followerStateSerialized,
-        expectedFollowerRaw
-      )
-    );
-    const radarRollback = await rollbackFriendRadarRestore(
-      validated.ownerUid,
-      initial.restoredRaw,
-      initial.preRestoreRaw
-    );
-    const allRolledBack =
-      rollbackResults.every((entry) => entry.reason === "ROLLED_BACK") &&
-      radarRollback.reason === "FOLLOWER_RESTORE_FAILED_ROLLED_BACK";
-    const anyUncertain =
-      rollbackResults.some(
-        (entry) => entry.reason === "RESTORE_STATE_UNCERTAIN"
-      ) || radarRollback.reason === "RESTORE_STATE_UNCERTAIN";
-    let reason = "V4_DOMAIN_RESTORE_FAILED_PARTIAL";
-    if (allRolledBack) reason = "V4_DOMAIN_RESTORE_FAILED_ROLLED_BACK";
-    else if (anyUncertain) reason = "RESTORE_STATE_UNCERTAIN";
-    return {
-      ok: false,
-      failureKind: "BACKUP_RESTORE_ERROR",
-      reason,
-      rollbackSucceeded: allRolledBack,
-      v4Domain: failedSpec ? failedSpec.key : null,
-      v4FailureKind,
-    };
+    return { ok: false, failureKind: "BACKUP_RESTORE_ERROR", reason, rollbackSucceeded: !partial, ...details };
   }
 
-  // The last third of a v3 restore. By now Friend Radar and the follower state
-  // hold the backup's values. If the notes cannot be written and are known to
-  // be untouched, both earlier writes are undone, each only while its bytes are
-  // still the ones this restore wrote. The result is "rolled back" only when
-  // both were; anything less is reported as partial or uncertain.
-  async function finishFriendNotesRestore(
-    validated,
-    initial,
-    expectedFollowerRaw,
-    expectedFriendNotesRaw,
-    expectedV4Tokens
-  ) {
-    const notesWrite = await restoreFriendNotesFromBackup(
+  async function restoreValidatedBackup(validated, ...preview) {
+    if (!isCurrentOwner(validated.ownerUid)) {
+      return { ok: false, failureKind: "BACKUP_RESTORE_ERROR", reason: "OWNER_UID_MISMATCH" };
+    }
+    return withRelationshipTaskLock(
       validated.ownerUid,
-      validated.friendNotesSerialized,
-      expectedFriendNotesRaw
-    );
-    if (notesWrite.ok) {
-      if (!validated.v4DomainsCovered) {
-        return {
-          ok: true,
-          state: initial.state,
-          followerRestored: true,
-          friendNotesRestored: true,
-          v4DomainsRestored: false,
-        };
+      async () => {
+        try {
+          return await writeValidatedBackup(validated, ...preview);
+        } catch (_) {
+          return restoreStateUncertain();
+        }
       }
-      return await finishV4DomainsRestore(
-        validated,
-        initial,
-        expectedFollowerRaw,
-        expectedFriendNotesRaw,
-        expectedV4Tokens
-      );
-    }
-    const friendNotesFailureKind = notesWrite.failureKind || "UNKNOWN_FAILURE";
-    if (notesWrite.outcomeUnknown === true) {
-      return { ...restoreStateUncertain(null), friendNotesFailureKind };
-    }
-
-    const followerRollback = await rollbackFollowerRestore(
-      validated.ownerUid,
-      validated.followerStateSerialized,
-      expectedFollowerRaw
     );
-    const radarRollback = await rollbackFriendRadarRestore(
-      validated.ownerUid,
-      initial.restoredRaw,
-      initial.preRestoreRaw
-    );
-    const followerRolledBack = followerRollback.reason === "ROLLED_BACK";
-    const radarRolledBack =
-      radarRollback.reason === "FOLLOWER_RESTORE_FAILED_ROLLED_BACK";
-    let reason = "FRIEND_NOTES_RESTORE_FAILED_PARTIAL";
-    if (followerRolledBack && radarRolledBack) {
-      reason = "FRIEND_NOTES_RESTORE_FAILED_ROLLED_BACK";
-    } else if (
-      followerRollback.reason === "RESTORE_STATE_UNCERTAIN" ||
-      radarRollback.reason === "RESTORE_STATE_UNCERTAIN"
-    ) {
-      reason = "RESTORE_STATE_UNCERTAIN";
-    }
-    return {
-      ok: false,
-      failureKind: "BACKUP_RESTORE_ERROR",
-      reason,
-      rollbackSucceeded: followerRolledBack && radarRolledBack,
-      friendNotesFailureKind,
-    };
   }
 
-  async function restoreValidatedBackup(
+  async function writeValidatedBackup(
     validated,
     expectedCurrentRaw,
     expectedFollowerRaw,
@@ -890,7 +663,10 @@
       };
     }
 
-    if (validated.v4DomainsCovered && !isPlainObject(expectedV4Tokens)) {
+    if (validated.v4DomainsCovered && (
+      !isPlainObject(expectedV4Tokens) ||
+      V4_RESTORE_DOMAIN_SPECS.some((spec) => !hasOwn(expectedV4Tokens, spec.key) || expectedV4Tokens[spec.key] === undefined)
+    )) {
       return {
         ok: false,
         failureKind: "BACKUP_RESTORE_ERROR",
@@ -924,7 +700,7 @@
         if (fresh.raw !== expectedCurrentRaw) {
           return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
         }
-        const persisted = persistState(validated.ownerUid, validated.state);
+        const persisted = persistState(validated.ownerUid, validated.state, fresh.raw);
         // The pre-write comparison above already passed, so from here the write
         // has been attempted and a failure no longer proves nothing was stored.
         // One bounded re-read inside this lock is used only to prove that the
@@ -937,7 +713,7 @@
           );
         }
         const reloaded = loadState(validated.ownerUid);
-        if (!reloaded.ok) return restoreStateUncertain(null);
+        if (!reloaded.ok) return restoreStateUncertain();
         if (reloaded.raw !== validated.stateSerialized) {
           return friendRadarRestoreWriteOutcome(validated.ownerUid, fresh.raw, {
             ok: false,
@@ -954,69 +730,36 @@
     );
     if (!initial.ok) return initial;
 
-    // A v1 backup carries no follower information, so the current follower state
-    // is deliberately left exactly as it is.
-    if (!validated.followerCovered) {
-      return {
-        ok: true,
-        state: initial.state,
-        followerRestored: false,
-        friendNotesRestored: false,
-        v4DomainsRestored: false,
-      };
+    const ownerUid = validated.ownerUid;
+    const committed = [{
+      spec: RADAR_RESTORE,
+      preRawValue: initial.preRestoreRaw,
+      preToken: restoreValueToken(RADAR_RESTORE, initial.preRestoreRaw),
+      restoredToken: restoreValueToken(RADAR_RESTORE, initial.restoredRaw),
+    }];
+    const remaining = [];
+    if (validated.followerCovered) {
+      remaining.push([FOLLOWER_RESTORE, restoreValueToken(FOLLOWER_RESTORE, expectedFollowerRaw)]);
     }
-
-    // The Friend Radar lock is released before the follower lock is taken, so
-    // the two module locks are never held at the same time.
-    const followerWrite = await restoreFollowerStateFromBackup(
-      validated.ownerUid,
-      validated.followerState,
-      expectedFollowerRaw
-    );
-    if (followerWrite.ok) {
-      // A v2 backup carries no Friend Notes, so the current ones are left
-      // exactly as they are, just as v1 leaves the follower state alone.
-      if (!validated.friendNotesCovered) {
-        return {
-          ok: true,
-          state: initial.state,
-          followerRestored: true,
-          friendNotesRestored: false,
-          v4DomainsRestored: false,
-        };
-      }
-      // The follower lock is released before the notes lock is taken: no two
-      // module locks are ever held at the same time.
-      return await finishFriendNotesRestore(
-        validated,
-        initial,
-        expectedFollowerRaw,
-        expectedFriendNotesRaw,
-        expectedV4Tokens
-      );
+    if (validated.friendNotesCovered) {
+      remaining.push([NOTES_RESTORE, restoreValueToken(NOTES_RESTORE, expectedFriendNotesRaw)]);
     }
-
-    // Rolling Friend Radar back and calling the restore cancelled is only honest
-    // when the follower half is known not to have mutated. Once a follower
-    // mutation may already have landed, the pair is reported as uncertain and
-    // Friend Radar is left where the restore put it.
-    if (followerWrite.outcomeUnknown === true) {
-      return restoreStateUncertain(
-        followerWrite.failureKind || "UNKNOWN_FAILURE"
-      );
+    if (validated.v4DomainsCovered) {
+      for (const spec of V4_RESTORE_DOMAIN_SPECS) remaining.push([spec, expectedV4Tokens[spec.key]]);
     }
-
-    const rollback = await rollbackFriendRadarRestore(
-      validated.ownerUid,
-      initial.restoredRaw,
-      initial.preRestoreRaw
-    );
+    for (const [spec, expectedToken] of remaining) {
+      const result = await restoreSingleDomain(ownerUid, spec, validated[spec.key], expectedToken);
+      if (!result.ok) return undoBackupWrites(ownerUid, committed, spec, result);
+      committed.push({ spec, ...result });
+    }
+    if (!storedValuesMatch(ownerUid, committed, "restoredToken")) return restoreStateUncertain();
+    if (validated.v4DomainsCovered) reloadUsageStateAfterRestore(ownerUid);
     return {
-      ok: false,
-      failureKind: "BACKUP_RESTORE_ERROR",
-      reason: rollback.reason,
-      rollbackSucceeded: rollback.reason === "FOLLOWER_RESTORE_FAILED_ROLLED_BACK",
-      followerFailureKind: followerWrite.failureKind || "UNKNOWN_FAILURE",
+      ok: true,
+      state: initial.state,
+      followerRestored: validated.followerCovered,
+      friendNotesRestored: validated.friendNotesCovered,
+      v4DomainsRestored: validated.v4DomainsCovered,
     };
   }
 
@@ -1028,33 +771,10 @@
     try {
       observedRaw = GM_getValue(storageKey(ownerUid), null);
     } catch (_) {
-      return restoreStateUncertain(null);
+      return restoreStateUncertain();
     }
-    const normalized = typeof observedRaw === "string" ? observedRaw : null;
-    if (normalized === preRestoreRaw) return failure;
-    return restoreStateUncertain(null);
-  }
-
-  // Undoes this restore's Friend Radar write, and only this restore's write. The
-  // whole read/compare/write/verify sequence happens inside one lock callback.
-  //
-  // If the stored bytes are no longer the ones this restore wrote, another tab
-  // has committed something newer and legitimate since; that value is left
-  // alone rather than overwritten, and the outcome is reported as such.
-  async function rollbackFriendRadarRestore(ownerUid, restoredRaw, preRestoreRaw) {
-    const outcome = await withFriendRadarStateLock(ownerUid, async () => {
-      const currentRaw = GM_getValue(storageKey(ownerUid), null);
-      if (currentRaw !== restoredRaw) {
-        return { reason: "RESTORE_CONCURRENT_STATE_CHANGED" };
-      }
-      return writeFriendRadarRaw(ownerUid, preRestoreRaw)
-        ? { reason: "FOLLOWER_RESTORE_FAILED_ROLLED_BACK" }
-        : { reason: "RESTORE_STATE_UNCERTAIN" };
-    });
-    if (outcome && outcome.failureKind === "STATE_LOCK_UNAVAILABLE") {
-      return { reason: "RESTORE_STATE_UNCERTAIN" };
-    }
-    return outcome;
+    if (observedRaw === preRestoreRaw) return { ...failure, unchanged: true };
+    return restoreStateUncertain();
   }
 
   function snapshotRecordCount(state) {
@@ -1065,7 +785,13 @@
   // flight. Restore writes both module states, so it must obey the same gate at
   // entry and again at the confirmation click, after the user wait.
   function restoreBlockedByRunningOperation() {
-    return anyRelationshipTaskBusy();
+    return backupRestoreSelecting || anyRelationshipTaskBusy();
+  }
+
+  function usageBackupSummary(state) {
+    return state === null
+      ? "无使用统计"
+      : `${Object.keys(state.days).length + 1} 天（最近日期 ${state.currentDay.date}）`;
   }
 
   function friendNoteCount(state) {
@@ -1083,6 +809,14 @@
     expectedV4Tokens = null
   ) {
     const body = showPanel("恢复备份", true);
+    if (!panelRoot?.contains(body)) return;
+    if (validated.v4DomainsCovered) {
+      usagePreviewOwnerUid = validated.ownerUid;
+      panelDismissHandler = () => {
+        usagePreviewOwnerUid = null;
+        if (usageRuntimeOwnerUid === validated.ownerUid) usageLastHeartbeatMonotonic = usageMonotonicNow();
+      };
+    }
     body.append(
       createElement(
         "p",
@@ -1152,7 +886,12 @@
         : "无法读取（将被备份内容替换）"
     );
     addLine(body, "备份快照记录数", snapshotRecordCount(validated.state));
+    const unreadable = "无法读取（将被备份内容替换）";
     if (validated.followerCovered) {
+      const current = loadFollowerState(validated.ownerUid);
+      addLine(body, "当前粉丝快照记录数", current.ok ? snapshotRecordCount(current.state) : unreadable);
+      addLine(body, "当前粉丝变化事件数", current.ok ? current.state.events.length : unreadable);
+      addLine(body, "备份粉丝快照记录数", validated.followerState ? snapshotRecordCount(validated.followerState) : "无粉丝快照");
       addLine(
         body,
         "备份中的粉丝变化事件数",
@@ -1187,6 +926,14 @@
       }
     }
     if (validated.v4DomainsCovered) {
+      const logs = loadFollowerRemovalLogForBackup(validated.ownerUid);
+      const presets = loadFollowerHygienePresetsForBackup(validated.ownerUid);
+      const meter = loadUsageStateForBackup(validated.ownerUid);
+      const visits = loadProfileVisitsForBackup(validated.ownerUid);
+      addLine(body, "当前粉丝移除记录数", logs.ok ? logs.state?.entries.length ?? 0 : unreadable);
+      addLine(body, "当前粉丝筛选方案数", presets.ok ? presets.state?.presets.length ?? 0 : unreadable);
+      addLine(body, "当前使用统计", meter.ok ? usageBackupSummary(meter.state) : unreadable);
+      addLine(body, "当前主页访问记录数", visits.ok ? Object.keys(visits.visits || {}).length : unreadable);
       addLine(
         body,
         "备份粉丝移除记录数",
@@ -1201,13 +948,7 @@
           ? "无筛选方案"
           : validated.followerHygienePresets.presets.length
       );
-      addLine(
-        body,
-        "备份使用统计",
-        validated.usageState === null
-          ? "无使用统计"
-          : `已包含（最近日期 ${validated.usageState.currentDay.date}）`
-      );
+      addLine(body, "备份使用统计", usageBackupSummary(validated.usageState));
       addLine(
         body,
         "备份主页访问记录数",
@@ -1235,8 +976,31 @@
     exportButton.type = "button";
     confirmButton.type = "button";
     exportButton.disabled = !currentLoaded.ok;
-    exportButton.addEventListener("click", () => void exportBackup());
+    const status = createElement("p", "", "wfr-muted");
+    status.setAttribute("role", "status");
+    exportButton.addEventListener("click", async () => {
+      if (exportButton.disabled || !panelRoot?.contains(body)) return;
+      if (!isCurrentOwner(validated.ownerUid)) return showToolkitHome();
+      exportButton.disabled = true;
+      confirmButton.disabled = true;
+      status.textContent = "正在备份当前数据…";
+      try {
+        const saved = await saveCurrentBackup();
+        status.className = saved.ok ? "wfr-muted" : "wfr-error";
+        status.textContent = !saved.ok
+          ? "当前数据未能备份。" + failureText(saved)
+          : saved.saveResult.cancelled
+            ? "导出已取消。"
+            : saved.saveResult.method === "save-picker"
+              ? "当前数据已保存。"
+              : "已请求浏览器下载当前备份，请确认文件已保存。";
+      } finally {
+        exportButton.disabled = false;
+        confirmButton.disabled = false;
+      }
+    });
     confirmButton.addEventListener("click", async () => {
+      if (confirmButton.disabled || !panelRoot?.contains(body)) return;
       exportButton.disabled = true;
       confirmButton.disabled = true;
       if (restoreBlockedByRunningOperation()) {
@@ -1248,7 +1012,12 @@
       // The outcome of a restore must be seen, and showing it replaces the
       // panel. So the preview stays put until the transaction has ended: the
       // user cannot leave it, open something else and have that replaced.
+      status.textContent = "正在恢复备份，请勿刷新或关闭页面…";
+      status.setAttribute("tabindex", "-1");
+      status.focus();
+      backupRestoreRunning = true;
       setPanelExitLocked(true);
+      syncBeforeUnloadGuard();
       let restored;
       try {
         restored = await restoreValidatedBackup(
@@ -1266,12 +1035,21 @@
           errorName: error && error.name ? String(error.name) : "Error",
         };
       } finally {
+        backupRestoreRunning = false;
         setPanelExitLocked(false);
+        syncBeforeUnloadGuard();
       }
       if (!restored.ok) {
         showFailure("恢复备份失败", restored);
         return;
       }
+      const { ownerUid } = validated;
+      if (unseenManualRadarResult?.ownerUid === ownerUid) unseenManualRadarResult = null;
+      if (restored.followerRestored && unseenManualFollowerResult?.ownerUid === ownerUid) unseenManualFollowerResult = null;
+      if (unseenManualAllResult?.ownerUid === ownerUid) unseenManualAllResult = null;
+      lastManualUpdateByOwner.delete(ownerUid);
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
+      refreshActiveProfile(ownerUid, restored.v4DomainsRestored ? validated.profileVisits : undefined);
       // An open profile panel would otherwise keep showing the replaced note.
       if (restored.friendNotesRestored) rebuildProfileFriendNotes();
       showUnreadBadgeForState(restored.state);
@@ -1298,10 +1076,11 @@
       );
     });
     actions.append(exportButton, confirmButton);
-    body.append(actions);
+    body.append(actions, status);
   }
 
   async function restoreBackup() {
+    if (backupRestoreSelecting) return;
     if (restoreBlockedByRunningOperation()) {
       showFailure("恢复备份", {
         failureKind: "UPDATE_ALREADY_RUNNING",
@@ -1312,6 +1091,83 @@
     if (!uidResult.ok) {
       showFailure("恢复备份", uidResult);
       return;
+    }
+    backupRestoreSelecting = true;
+    try {
+      await prepareRestorePreview(uidResult);
+    } finally {
+      backupRestoreSelecting = false;
+    }
+  }
+
+  async function prepareRestorePreview(uidResult) {
+    const originalPanel = panelRoot;
+    function canPreview() {
+      if (panelRoot !== originalPanel) return false;
+      if (!isCurrentOwner(uidResult.uid)) {
+        showFailure("恢复备份", { failureKind: "BACKUP_RESTORE_ERROR", reason: "OWNER_UID_MISMATCH" });
+        return false;
+      }
+      if (anyRelationshipTaskBusy()) {
+        showFailure("恢复备份", { failureKind: "UPDATE_ALREADY_RUNNING" });
+        return false;
+      }
+      return true;
+    }
+    let file;
+    try {
+      file = await selectBackupFile();
+    } catch (error) {
+      if (!canPreview()) return;
+      showFailure("恢复备份", {
+        failureKind: "BACKUP_RESTORE_ERROR",
+        reason: "FILE_READ_ERROR",
+        errorName: error && error.name ? String(error.name) : "Error",
+      });
+      return;
+    }
+    if (!canPreview()) return;
+    if (file === null) {
+      announceCancelWithoutReplacingPanel("恢复已取消。");
+      return;
+    }
+
+    // Event histories grow over time. Warn before allocating both the input
+    // string and its parsed copy without making large genuine exports unusable.
+    if (
+      file.size > 32 * 1024 * 1024 &&
+      !window.confirm("备份超过 32 MiB，读取和校验可能占用较多内存。继续读取吗？")
+    ) {
+      announceCancelWithoutReplacingPanel("恢复已取消。");
+      return;
+    }
+    let text;
+    try {
+      text = await file.text();
+    } catch (error) {
+      if (!canPreview()) return;
+      showFailure("恢复备份", {
+        failureKind: "BACKUP_RESTORE_ERROR",
+        reason: "FILE_READ_ERROR",
+        errorName: error && error.name ? String(error.name) : "Error",
+      });
+      return;
+    }
+    if (!canPreview()) return;
+    const validated = validateBackupText(text, uidResult.uid);
+    if (!validated.ok) {
+      showFailure("恢复备份", validated);
+      return;
+    }
+    if (validated.v4DomainsCovered && usageRuntimeOwnerUid === uidResult.uid) {
+      // Let a write already in progress settle before capturing the preview.
+      if (usageFlushInFlight) await usageFlushInFlight;
+      if (!canPreview()) return;
+      if (loadUsageStateForBackup(uidResult.uid).ok) {
+        const flushed = await flushUsageState();
+        if (!canPreview()) return;
+        if (!flushed.ok) return showFailure("恢复备份", { ...flushed, usageOperation: "flush" });
+      }
     }
     let currentLoaded = loadState(uidResult.uid);
     if (!currentLoaded.ok) {
@@ -1326,54 +1182,22 @@
       currentLoaded = { ok: false, raw: token.raw };
     }
 
-    let file;
-    try {
-      file = await selectBackupFile();
-    } catch (error) {
-      showFailure("恢复备份", {
-        failureKind: "BACKUP_RESTORE_ERROR",
-        reason: "FILE_READ_ERROR",
-        errorName: error && error.name ? String(error.name) : "Error",
-      });
-      return;
-    }
-    if (file === null) {
-      announceCancelWithoutReplacingPanel("恢复已取消。");
-      return;
-    }
-
-    let text;
-    try {
-      text = await file.text();
-    } catch (error) {
-      showFailure("恢复备份", {
-        failureKind: "BACKUP_RESTORE_ERROR",
-        reason: "FILE_READ_ERROR",
-        errorName: error && error.name ? String(error.name) : "Error",
-      });
-      return;
-    }
-    const validated = validateBackupText(text, uidResult.uid);
-    if (!validated.ok) {
-      showFailure("恢复备份", validated);
-      return;
-    }
     // The follower bytes the user is about to review become this restore's
     // expected value, exactly as the Friend Radar raw already does. A v1 backup
     // touches no follower state, so it neither needs nor reads the token.
     let expectedFollowerRaw = null;
     if (validated.followerCovered) {
-      const followerToken = currentFollowerRestoreToken(uidResult.uid);
+      const followerToken = readRestoreDomain(FOLLOWER_RESTORE, uidResult.uid);
       if (!followerToken.ok) {
         showFailure("恢复备份", followerToken);
         return;
       }
-      expectedFollowerRaw = followerToken.raw;
+      expectedFollowerRaw = followerToken.rawValue;
     }
     // Friend Notes follow the same rule. For a v1/v2 backup the notes are only
     // read to tell the user they stay as they are; an unreadable value there
     // blocks nothing, because that restore never touches it.
-    const friendNotesToken = currentFriendNotesRestoreToken(uidResult.uid);
+    const friendNotesToken = readRestoreDomain(NOTES_RESTORE, uidResult.uid);
     if (validated.friendNotesCovered && !friendNotesToken.ok) {
       showFailure("恢复备份", friendNotesToken);
       return;
@@ -1392,9 +1216,9 @@
       currentLoaded,
       expectedFollowerRaw,
       {
-        expectedRaw: friendNotesToken.ok ? friendNotesToken.raw : null,
+        expectedRaw: friendNotesToken.ok ? friendNotesToken.rawValue : null,
         current: friendNotesToken.ok
-          ? friendNotesStateFromRaw(friendNotesToken.raw, uidResult.uid)
+          ? friendNotesStateFromRaw(friendNotesToken.rawValue, uidResult.uid)
           : friendNotesToken,
       },
       expectedV4Tokens
@@ -1423,23 +1247,19 @@
     } catch (error) {
       throw backupExportError("FALLBACK_CREATE_URL", error);
     }
+    let link;
     try {
-      const link = createElement("a");
+      link = createElement("a");
       link.href = objectUrl;
       link.download = filename;
       link.hidden = true;
       document.body.append(link);
-      try {
-        link.click();
-      } finally {
-        if (link.parentNode) link.parentNode.removeChild(link);
-        setTimeout(
-          () => URL.revokeObjectURL(objectUrl),
-          OBJECT_URL_REVOKE_DELAY_MS
-        );
-      }
+      link.click();
     } catch (error) {
       throw backupExportError("FALLBACK_TRIGGER_DOWNLOAD", error);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), OBJECT_URL_REVOKE_DELAY_MS);
+      if (link?.parentNode) link.parentNode.removeChild(link);
     }
   }
 
@@ -1521,23 +1341,16 @@
     return { method: "browser-download", filename };
   }
 
-  async function exportBackup() {
-    const uidResult = determineCurrentUid();
-    if (!uidResult.ok) {
-      showFailure("导出备份", uidResult);
-      return;
-    }
+  function readCurrentBackup(uidResult) {
     const loaded = loadState(uidResult.uid);
     if (!loaded.ok) {
-      showFailure("导出备份", loaded);
-      return;
+      return loaded;
     }
     // Only the last successfully persisted follower state is exported; an
     // unreadable one fails the export rather than silently backing up "none".
     const followerLoaded = loadFollowerState(uidResult.uid);
     if (!followerLoaded.ok) {
-      showFailure("导出备份", followerLoaded);
-      return;
+      return followerLoaded;
     }
     const followerStateForBackup =
       followerLoaded.raw === null ? null : followerLoaded.state;
@@ -1545,30 +1358,25 @@
     // instead of producing a backup that claims there were none.
     const friendNotesLoaded = loadFriendNotesState(uidResult.uid);
     if (!friendNotesLoaded.ok) {
-      showFailure("导出备份", friendNotesLoaded);
-      return;
+      return friendNotesLoaded;
     }
     const friendNotesForBackup =
       friendNotesLoaded.raw === null ? null : friendNotesLoaded.state;
     const removalLogLoaded = loadFollowerRemovalLogForBackup(uidResult.uid);
     if (!removalLogLoaded.ok) {
-      showFailure("导出备份", removalLogLoaded);
-      return;
+      return removalLogLoaded;
     }
     const presetsLoaded = loadFollowerHygienePresetsForBackup(uidResult.uid);
     if (!presetsLoaded.ok) {
-      showFailure("导出备份", presetsLoaded);
-      return;
+      return presetsLoaded;
     }
     const usageLoaded = loadUsageStateForBackup(uidResult.uid);
     if (!usageLoaded.ok) {
-      showFailure("导出备份", usageLoaded);
-      return;
+      return usageLoaded;
     }
     const profileVisitsLoaded = loadProfileVisitsForBackup(uidResult.uid);
     if (!profileVisitsLoaded.ok) {
-      showFailure("导出备份", profileVisitsLoaded);
-      return;
+      return profileVisitsLoaded;
     }
     const v4DomainsForBackup = {
       followerRemovalLog: removalLogLoaded.state,
@@ -1577,6 +1385,44 @@
       profileVisits: profileVisitsLoaded.visits,
     };
 
+    const v4Raw = {
+      followerRemovalLog: removalLogLoaded.raw,
+      followerHygienePresets: presetsLoaded.raw,
+      profileVisits: profileVisitsLoaded.visits,
+      usageState: usageLoaded.raw,
+    };
+    const original = [
+      [RADAR_RESTORE, loaded.raw],
+      [FOLLOWER_RESTORE, followerLoaded.raw],
+      [NOTES_RESTORE, friendNotesLoaded.raw],
+      ...V4_RESTORE_DOMAIN_SPECS.map((spec) => [spec, v4Raw[spec.key]]),
+    ].map(([spec, raw]) => ({ spec, token: restoreValueToken(spec, raw) }));
+    if (!storedValuesMatch(uidResult.uid, original, "token")) {
+      return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
+    }
+    return { ok: true, loaded, followerStateForBackup, friendNotesForBackup, v4DomainsForBackup };
+  }
+
+  async function saveCurrentBackup() {
+    const uidResult = determineCurrentUid();
+    if (!uidResult.ok) return uidResult;
+    // Include this tab's activity up to the export, even between two timer
+    // ticks. The file picker itself must not hold the lock. Without Web Locks
+    // the meter cannot start, but a read-only export is still available.
+    const data = pageLockManager() === null
+      ? readCurrentBackup(uidResult)
+      : await withRelationshipTaskLock(uidResult.uid, async () => {
+          if (usageRuntimeOwnerUid === uidResult.uid) {
+            if (usageFlushInFlight) await usageFlushInFlight;
+            if (!isCurrentOwner(uidResult.uid)) return { ok: false, failureKind: "UID_UNAVAILABLE" };
+            const flushed = await flushUsageState();
+            if (!flushed.ok) return { ...flushed, usageOperation: "flush" };
+          }
+          return readCurrentBackup(uidResult);
+        });
+    if (!data.ok) return data;
+    if (!isCurrentOwner(uidResult.uid)) return { ok: false, failureKind: "UID_UNAVAILABLE" };
+    const { loaded, followerStateForBackup, friendNotesForBackup, v4DomainsForBackup } = data;
     const exportedAt = new Date();
     const filename = backupFilename(uidResult.uid, exportedAt);
     let saveResult;
@@ -1592,14 +1438,30 @@
       const json = serializeBackup(backup);
       saveResult = await saveBackup(json, filename);
     } catch (error) {
-      showFailure("导出备份", {
+      return {
         failureKind: "BACKUP_EXPORT_ERROR",
         backupStage: error && error.backupStage ? String(error.backupStage) : "PREPARE_BACKUP",
         errorName: error && error.name ? String(error.name) : "Error",
-      });
-      return;
+      };
     }
 
+    return { ...data, uidResult, saveResult };
+  }
+
+  async function exportBackup() {
+    const originalPanel = panelRoot;
+    const saved = await saveCurrentBackup();
+    if (panelRoot !== originalPanel) {
+      const message = !saved.ok ? "备份导出失败，请重新导出。"
+        : saved.saveResult.cancelled ? "导出已取消。"
+        : saved.saveResult.method === "save-picker" ? "备份已保存。"
+        : "已请求浏览器下载备份。";
+      setLauncherStatus(message, AUTO_STATUS_DURATION_MS);
+      return;
+    }
+    if (!saved.ok) return showFailure("导出备份", saved);
+    const { uidResult, loaded, followerStateForBackup, friendNotesForBackup, v4DomainsForBackup, saveResult } = saved;
+    if (!isCurrentOwner(uidResult.uid)) return showToolkitHome();
     if (saveResult.cancelled) {
       announceCancelWithoutReplacingPanel("导出已取消。");
       return;
@@ -1657,9 +1519,7 @@
     addLine(
       body,
       "使用统计",
-      v4DomainsForBackup.usageState === null
-        ? "无使用统计"
-        : `已包含（最近日期 ${v4DomainsForBackup.usageState.currentDay.date}）`
+      usageBackupSummary(v4DomainsForBackup.usageState)
     );
     addLine(
       body,

@@ -6,6 +6,7 @@
   ]);
   let customSidebarTitles = new Set();
   let sidebarObserver = null;
+  let sidebarDiscoveryTimer = null;
   let watchedSidebar = null;
   let markedSidebarCards = new Set();
   let sidebarPicker = null;
@@ -53,50 +54,59 @@
 
   function sidebarCardTitle(card) {
     const header = card.querySelector(".wbpro-side-tit");
-    const label = header?.querySelector(".f16.fm, .woo-box-item-flex") ||
-      card.querySelector('[class*="_topicTitleText_"], h2, h3');
-    if (label?.closest(".wbpro-side") === card) return label.textContent.trim().replace(/\s+/g, " ");
-    if (header?.closest(".wbpro-side") !== card) {
-      // Weibo also renders standalone navigation cards containing only a label and arrow.
-      const option = card.querySelector(".wbpro-side-opt > span:first-child");
-      const text = option?.textContent.trim();
-      return text && option.closest(".wbpro-side") === card && card.textContent.trim() === text
-        ? text.replace(/\s+/g, " ") : "";
+    if (header?.closest(".wbpro-side") === card) {
+      const label = header.querySelector(".f16.fm, .woo-box-item-flex");
+      if (label?.closest(".wbpro-side") === card && label.textContent.trim()) {
+        return label.textContent.trim().replace(/\s+/g, " ");
+      }
+      const directText = [...header.childNodes].filter((node) => node.nodeType === 3)
+        .map((node) => node.textContent).join("").trim();
+      const first = header.firstElementChild;
+      const title = directText || (first && !first.matches("a, button, [role=button]") ? first.textContent : "");
+      return title.trim().replace(/\s+/g, " ");
     }
-    // Some headers put the title in a text node alongside a refresh button.
-    const directText = [...header.childNodes].filter((node) => node.nodeType === 3)
-      .map((node) => node.textContent).join("").trim();
-    const first = header.firstElementChild;
-    const title = directText || (first && !first.matches("a, button, [role=button]") ? first.textContent : "");
-    return title.trim().replace(/\s+/g, " ");
+    const label = card.querySelector('[class*="_topicTitleText_"], h2, h3');
+    if (label?.closest(".wbpro-side") === card) return label.textContent.trim().replace(/\s+/g, " ");
+    const option = card.querySelector(".wbpro-side-opt > span:first-child");
+    const text = option?.textContent.trim();
+    return text && option.closest(".wbpro-side") === card && card.textContent.trim() === text
+      ? text.replace(/\s+/g, " ") : "";
   }
 
-  function syncSidebarCards() {
+  function syncSidebarCards(attempt = 0) {
     const hidden = hiddenSidebarTitles();
-    const active = hidden.size > 0 || sidebarPicker !== null;
+    const active = sidebarPicker !== null || (!pageCleanupPreferences.hideRightSidebar && hidden.size > 0);
     const root = active ? document.getElementById("__sidebar") : null;
-    if (root !== watchedSidebar || active !== Boolean(sidebarObserver)) {
+    if (sidebarDiscoveryTimer !== null) {
+      clearTimeout(sidebarDiscoveryTimer);
+      sidebarDiscoveryTimer = null;
+    }
+    // Routes without a sidebar should not observe every feed mutation. A
+    // navigation or settings change starts a fresh bounded discovery window.
+    if (active && !root && attempt < PAGE_FEED_ROOT_DISCOVERY_MAX_ATTEMPTS) {
+      sidebarDiscoveryTimer = setTimeout(() => {
+        sidebarDiscoveryTimer = null;
+        syncSidebarCards(attempt + 1);
+      }, PAGE_FEED_ROOT_DISCOVERY_DELAY_MS);
+    }
+    const waiting = active && !root && sidebarDiscoveryTimer === null;
+    if (root !== watchedSidebar || (!root && (waiting || sidebarObserver))) {
       sidebarObserver?.disconnect();
       watchedSidebar = root;
       sidebarObserver = null;
-      if (active) {
-        sidebarObserver = new MutationObserver((changes) => {
-          if (document.getElementById("__sidebar") !== watchedSidebar ||
-              changes.some((change) => watchedSidebar?.contains(change.target))) {
+      if (root) {
+        sidebarObserver = observePageRegion(root, {
+          childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["id", "class"],
+        }, (changes) => {
+          if (document.getElementById("__sidebar") !== root || changes.some((change) => root.contains(change.target))) {
             syncSidebarCards();
           }
         });
-        if (root) {
-          sidebarObserver.observe(root, {
-            childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class"],
-          });
-          // Weibo may replace any ancestor when switching routes.
-          for (let parent = root.parentElement; parent; parent = parent.parentElement) {
-            sidebarObserver.observe(parent, { childList: true });
-          }
-        } else {
-          sidebarObserver.observe(document.body, { childList: true, subtree: true });
-        }
+      } else if (waiting) {
+        sidebarObserver = observePageLayout(
+          () => document.getElementById("__sidebar"),
+          () => syncSidebarCards(attempt)
+        );
       }
     }
     const marked = new Set();

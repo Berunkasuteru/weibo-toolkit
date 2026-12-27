@@ -30,6 +30,7 @@
     const returnFocus = panelReturnFocus;
     panelDismissHandler = null;
     panelReturnFocus = null;
+    if (panelRoot) document.removeEventListener("keydown", handlePanelKeydown);
     if (panelRoot && panelRoot.parentNode) panelRoot.parentNode.removeChild(panelRoot);
     panelRoot = null;
     toolkitHomePanelRoot = null;
@@ -57,6 +58,43 @@
   function setPanelExitLocked(locked) {
     panelExitLocked = locked;
     for (const button of panelHeaderButtons) button.disabled = locked;
+  }
+
+  function isCurrentOwner(ownerUid) {
+    const current = determineCurrentUid();
+    return current.ok && current.uid === ownerUid;
+  }
+
+  // A Back callback can close over an entire list, including its query and
+  // selection. Check the account before the callback reads or renders any of it.
+  function ownerBackAction(ownerUid, reopen) {
+    return () => isCurrentOwner(ownerUid) ? reopen() : showToolkitHome();
+  }
+
+  // IMEs send intermediate input events, and may send one more input after
+  // compositionend. Refilter once per committed value, including a cleared one.
+  function onCommittedInput(input, update, cancelPending) {
+    let composing = false;
+    let original = "";
+    let committed = null;
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+      // A cancelled debounce must resume even when composition is dismissed.
+      original = cancelPending?.() ? null : input.value;
+      committed = null;
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      committed = input.value;
+      if (committed !== original) update();
+    });
+    input.addEventListener("input", (event) => {
+      if (composing || event.isComposing) return;
+      const duplicate = committed === input.value;
+      committed = null;
+      if (!duplicate) update();
+    });
+    return () => composing;
   }
 
   function isTextEntryElement(node) {
@@ -142,7 +180,6 @@
     closePanel();
     const root = createElement("div", null, "wfr-overlay wfr-root");
     applyThemeToRoot(root);
-    root.addEventListener("keydown", handlePanelKeydown);
     let backdropMouseDown = false;
     root.addEventListener("mousedown", (event) => {
       backdropMouseDown = Boolean(event && event.target === root);
@@ -195,6 +232,8 @@
     root.append(panel);
     document.body.append(root);
     panelRoot = root;
+    // Removing or disabling the focused control can move focus to body.
+    document.addEventListener("keydown", handlePanelKeydown);
     panelSizeFixed = keepSize;
     panelReturnFocus = opener || null;
     panel.focus();
@@ -253,12 +292,15 @@
       !usageEnabledPreference ||
       !usageCornerPreference ||
       usageRuntimeOwnerUid === null ||
+      !isCurrentOwner(usageRuntimeOwnerUid) ||
       usageState === null ||
       !document.body
     ) {
       removeUsageCorner();
       return;
     }
+    const display = usageStateForDisplay(usageRuntimeOwnerUid, usageGeneration);
+    if (!display.ok) return removeUsageCorner();
     if (!usageCornerButton) {
       usageCornerButton = createElement(
         "button",
@@ -267,42 +309,42 @@
       );
       usageCornerButton.id = USAGE_CORNER_ID;
       usageCornerButton.type = "button";
-      usageCornerButton.setAttribute("aria-label", "打开微博计步器");
       usageCornerButton.addEventListener("click", () => showUsageStatistics());
       applyThemeToRoot(usageCornerButton);
-      document.body.append(usageCornerButton);
+      (launcherButton?.parentNode || document.body).append(usageCornerButton);
     }
-    usageCornerButton.textContent = usageCornerText(usageState);
+    usageCornerButton.textContent = usageCornerText(display.state);
+    usageCornerButton.setAttribute("aria-label", usageCornerButton.textContent + "，打开微博计步器");
   }
 
-  function usageStateForDisplay(ownerUid) {
+  function usageStateForDisplay(ownerUid, generation) {
     if (usageRuntimeOwnerUid === ownerUid && usageState !== null) {
-      return { ok: true, state: usageState };
+      if (generation !== usageGeneration && !reloadUsageStateAfterRestore(ownerUid)) {
+        return { ok: false, failureKind: "STORAGE_ERROR" };
+      }
+      const now = Date.now();
+      const today = usageLocalDateKey(now);
+      if (usageState.currentDay.date === today) return { ok: true, state: usageState };
+      // A panel can open before the first heartbeat, or with tracking off.
+      // Rolling the live state here would move pending activity to the wrong day.
+      if (usagePending.activeSeconds > 0 || usagePending.postIds.size) {
+        return { ok: true, state: rollUsageStateToDate(usageState, today, now) };
+      }
     }
     return loadUsageState(ownerUid);
   }
 
-  async function clearUsageStatisticsForOwner(ownerUid) {
+  async function clearUsageStatisticsForOwner(ownerUid, generation = readUsageGeneration(ownerUid)) {
     const result = await withUsageStateLock(ownerUid, async () => {
+      if (!isCurrentOwner(ownerUid)) return { ok: false, failureKind: "UID_UNAVAILABLE" };
       try {
-        GM_deleteValue(usageStorageKey(ownerUid));
-        return GM_getValue(usageStorageKey(ownerUid), null) === null
-          ? { ok: true }
-          : { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
-      } catch (error) {
-        return {
-          ok: false,
-          failureKind: "PERSISTENCE_ERROR",
-          errorName: error && error.name ? String(error.name) : "Error",
-        };
+        return replaceUsageRaw(ownerUid, null, GM_getValue(usageStorageKey(ownerUid), null), generation);
+      } catch (_) {
+        return { ok: false, failureKind: "STORAGE_ERROR" };
       }
     });
     if (!result.ok) return result;
-    if (usageRuntimeOwnerUid === ownerUid) {
-      usageState = emptyUsageState(usageLocalDateKey());
-      usagePendingActiveSeconds = 0;
-      usagePendingPostIds = new Set();
-    }
+    if (usageRuntimeOwnerUid === ownerUid) reloadUsageStateAfterRestore(ownerUid);
     if (usageSessionOwnerUid === ownerUid) {
       usageSessionActiveSeconds = 0;
       usageSessionPostIds = new Set();
@@ -311,7 +353,11 @@
     return { ok: true };
   }
 
-  function appendUsageClearAction(body, ownerUid) {
+  function appendUsageClearAction(body, ownerUid, onBack, generation) {
+    if (generation === null) {
+      body.append(createElement("p", "无法核对使用统计版本，暂不能清空。请稍后重新打开。", "wfr-error"));
+      return;
+    }
     const actions = createElement("div", null, "wfr-actions");
     const clearButton = createElement(
       "button",
@@ -341,6 +387,8 @@
         if (typeof clearButton.focus === "function") clearButton.focus();
       });
       confirmClear.addEventListener("click", async () => {
+        if (!panelRoot?.contains(confirmClear) || confirmClear.disabled) return;
+        clearButton.disabled = true;
         cancel.disabled = true;
         confirmClear.disabled = true;
         const currentOwner = determineCurrentUid();
@@ -350,12 +398,13 @@
           });
           return;
         }
-        const cleared = await clearUsageStatisticsForOwner(ownerUid);
+        const cleared = await clearUsageStatisticsForOwner(ownerUid, generation);
+        if (!panelRoot?.contains(body)) return;
+        if (!isCurrentOwner(ownerUid)) return showToolkitHome();
         if (!cleared.ok) {
-          showFailure("微博计步器", cleared);
-          return;
+          return showFailure("微博计步器", { ...cleared, usageOperation: "clear" }, () => showUsageStatistics(null, onBack));
         }
-        showUsageStatistics("使用统计已清空。追踪偏好保持不变。");
+        showUsageStatistics("使用统计已清空。追踪偏好保持不变。", onBack);
       });
       confirmActions.append(cancel, confirmClear);
       confirmation.append(confirmActions);
@@ -366,15 +415,18 @@
     body.append(actions, confirmSlot);
   }
 
-  function showUsageStatistics(statusText = null) {
+  function showUsageStatistics(statusText = null, onBack = true) {
     const owner = determineCurrentUid();
     if (!owner.ok) {
       showFailure("微博计步器", owner);
       return;
     }
-    const loaded = usageStateForDisplay(owner.uid);
+    // Only a clear or restore changes this generation. Ordinary heartbeat
+    // writes must not invalidate a confirmation while the panel is open.
+    const generation = readUsageGeneration(owner.uid);
+    const loaded = usageStateForDisplay(owner.uid, generation);
     if (!loaded.ok) {
-      const body = showPanel("微博计步器", true);
+      const body = showPanel("微博计步器", onBack);
       body.append(
         createElement(
           "p",
@@ -382,10 +434,10 @@
           "wfr-error"
         )
       );
-      appendUsageClearAction(body, owner.uid);
+      appendUsageClearAction(body, owner.uid, onBack, generation);
       return;
     }
-    const body = showPanel("微博计步器", true);
+    const body = showPanel("微博计步器", onBack);
     if (statusText) body.append(createElement("p", statusText, "wfr-success"));
     body.append(createElement("h3", "今日"));
     addLine(
@@ -461,7 +513,7 @@
         "wfr-muted"
       )
     );
-    appendUsageClearAction(body, owner.uid);
+    appendUsageClearAction(body, owner.uid, onBack, generation);
   }
 
   // A restore can fail after one or both durable writes were already attempted,
@@ -541,6 +593,17 @@
   }
 
   function failureText(result) {
+    if (result.usageOperation === "flush") {
+      return "未能确认最新使用统计已保存，备份操作未继续。请检查本地存储后重试。";
+    }
+    if (result.usageOperation === "clear") {
+      if (result.failureKind === "CONCURRENT_MODIFICATION") {
+        return "使用统计已变化，本次未清空。请返回核对后再操作。";
+      }
+      return result.outcomeUnknown
+        ? "无法确认使用统计是否已清空。请返回核对当前数据。"
+        : "未能清空使用统计。请检查本地存储后重试。";
+    }
     if (result.failureKind === "BACKUP_RESTORE_ERROR") {
       const restoreMessages = {
         MALFORMED_JSON: "备份文件不是有效的 JSON。",
@@ -630,7 +693,7 @@
       result.failureKind === "PAGINATION_FAILURE" &&
       result.reason === "HARD_REQUEST_CEILING_REACHED"
     ) {
-      addLine(details, "已请求", result.requestsMade);
+      addLine(details, "列表请求数", result.requestsMade);
       addLine(details, "已读取", result.visibleRecordsCollected);
       if (typeof result.reportedTotal === "number") {
         addLine(details, "接口报告总数", result.reportedTotal);
@@ -646,7 +709,7 @@
         result.reason === "HARD_REQUEST_CEILING_REACHED"
       )
     ) {
-      addLine(details, "已发请求", result.requestsMade);
+      addLine(details, "列表请求数", result.requestsMade);
     }
     let stateMessage;
     let stateMessageClass = "wfr-muted";
@@ -655,7 +718,9 @@
         "更新结果无法完全确认。重试前请先查看“关系雷达状态”。";
       stateMessageClass = "wfr-error";
     } else if (result.failureKind === "PERSISTENCE_ERROR") {
-      if (result.rollbackSucceeded === true) {
+      if (result.unchanged) {
+        stateMessage = "写入失败，已核对本地数据与操作前一致。";
+      } else if (result.rollbackSucceeded === true) {
         stateMessage =
           "保存失败，但上一次本地状态已恢复。";
       } else {
@@ -679,6 +744,10 @@
 
   function showFailure(title, result, withBack = true) {
     const body = showPanel(title, withBack);
+    if (result.usageOperation) {
+      body.append(createElement("p", failureText(result), "wfr-error"));
+      return;
+    }
     if (
       [
         "BACKUP_EXPORT_ERROR",
@@ -731,6 +800,11 @@
       );
       return;
     }
+    if (result.unchanged) {
+      body.append(createElement("p", "写入失败，已核对本地数据与操作前一致。", "wfr-error"));
+      appendFailureCode(body, result);
+      return;
+    }
     appendRadarScanFailureDetails(body, result);
   }
 
@@ -762,7 +836,7 @@
       "未解析关系差值",
       result.snapshot.unresolvedRelationCount
     );
-    addLine(details, "请求数", result.requestsMade);
+    addLine(details, "列表请求数", result.requestsMade);
 
     const counts = countEventTypes(result.newEvents);
     for (const type of Object.values(EVENT)) {
@@ -792,7 +866,7 @@
     );
     if (typeof result.requestsMade === "number") {
       const details = createScanDetails("关系雷达");
-      addLine(details, "已发请求", result.requestsMade);
+      addLine(details, "列表请求数", result.requestsMade);
       body.append(details);
     }
   }
@@ -863,7 +937,7 @@
 
   const PROGRESS_FIELDS = Object.freeze([
     ["page", "当前页"],
-    ["requestsMade", "已请求"],
+    ["requestsMade", "列表请求数"],
     ["visibleRecordsCollected", "已读取"],
     ["reportedTotal", "接口报告总数"],
   ]);
@@ -903,10 +977,9 @@
 
   function showScanProgress(onCancel) {
     const body = showPanel("关系雷达更新");
-    body.append(
-      createElement("p", "正在读取可见关注，请保持页面打开。"),
-      createElement("div", null, "wfr-progress")
-    );
+    const status = createElement("p", "正在读取可见关注，请保持页面打开。");
+    status.setAttribute("role", "status");
+    body.append(status, createElement("div", null, "wfr-progress"));
     const tracker = appendProgressRows(body, PROGRESS_FIELDS);
     if (typeof onCancel === "function") {
       const cancelButton = createElement("button", "取消", "wfr-button");
@@ -1037,7 +1110,7 @@
     updateRunning = true;
     let result;
     try {
-      result = await performUpdate(
+      result = await withRelationshipTaskLock(run.ownerUid, () => performUpdate(
         (progress) => {
           run.latest = progress;
           run.render(progress);
@@ -1045,7 +1118,7 @@
         null,
         () => radarCancelRequested,
         { cancelSignal: cancelController.signal }
-      );
+      ));
     } catch (error) {
       result = {
         ok: false,
@@ -1073,7 +1146,8 @@
           : result.failureKind === "RADAR_SCAN_CANCELLED"
             ? "关系雷达已取消"
             : "关系雷达更新失败",
-        AUTO_STATUS_DURATION_MS
+        AUTO_STATUS_DURATION_MS,
+        run.ownerUid
       );
       refreshOpenToolkitHome();
       return;
@@ -1093,7 +1167,8 @@
     }
     const labels = {
       UID_UNAVAILABLE: "无法可靠识别当前登录账号。",
-      ACCOUNT_CHANGED_DURING_SCAN: "扫描期间登录账号发生变化。",
+      ACCOUNT_CHANGED_DURING_SCAN: FAILURE_LABELS.ACCOUNT_CHANGED_DURING_SCAN,
+      SESSION_UNVERIFIED: FAILURE_LABELS.SESSION_UNVERIFIED,
       LOGIN_REQUIRED: "登录已失效，请重新登录。",
       HTTP_ERROR: "接口返回 HTTP 错误。",
       CHALLENGE_OR_UNEXPECTED_RESPONSE: "收到验证页面或意外 HTML。",
@@ -1137,7 +1212,7 @@
       addLine(details, "停止页", result.failedPage);
     }
     if (typeof result.requestsMade === "number") {
-      addLine(details, "已发请求", result.requestsMade);
+      addLine(details, "列表请求数", result.requestsMade);
     }
     if (
       !cancelled &&
@@ -1178,7 +1253,9 @@
       body.append(
         createElement(
           "p",
-          "本地保存结果无法确认，请在重试前查看粉丝变化状态。",
+          result.unchanged
+            ? "写入失败，已核对本地粉丝数据与操作前一致。"
+            : "本地保存结果无法确认，请在重试前查看粉丝变化状态。",
           "wfr-error"
         )
       );
@@ -1241,7 +1318,7 @@
     }
     addLine(details, "读取记录", result.snapshot.rawRecordCount);
     addLine(details, "跨页重复", result.snapshot.crossPageDuplicateCount);
-    addLine(details, "请求数", result.requestsMade);
+    addLine(details, "列表请求数", result.requestsMade);
     appendFollowerVisibilityNote(body, result.snapshot);
     body.append(details);
   }
@@ -1253,7 +1330,7 @@
 
   const FOLLOWER_PROGRESS_FIELDS = Object.freeze([
     ["page", "当前页"],
-    ["requestsMade", "已请求"],
+    ["requestsMade", "列表请求数"],
     ["rawRecordCount", "已读取"],
     ["uniqueRecordCount", "去重后"],
     ["crossPageDuplicateCount", "跨页重复"],
@@ -1261,10 +1338,9 @@
 
   function showFollowerScanProgress(onCancel) {
     const body = showPanel("粉丝快照更新");
-    body.append(
-      createElement("p", "正在读取 API 可见粉丝，请保持页面打开。"),
-      createElement("div", null, "wfr-progress")
-    );
+    const status = createElement("p", "正在读取 API 可见粉丝，请保持页面打开。");
+    status.setAttribute("role", "status");
+    body.append(status, createElement("div", null, "wfr-progress"));
     const tracker = appendProgressRows(body, FOLLOWER_PROGRESS_FIELDS);
     const cancelButton = createElement("button", "取消", "wfr-button");
     cancelButton.type = "button";
@@ -1327,14 +1403,14 @@
     followerUpdateRunning = true;
     let result;
     try {
-      result = await performFollowerUpdate(
+      result = await withRelationshipTaskLock(run.ownerUid, () => performFollowerUpdate(
         (progress) => {
           run.latest = progress;
           run.render(progress);
         },
         () => followerCancelRequested,
         { cancelSignal: cancelController.signal }
-      );
+      ));
     } catch (error) {
       result = {
         ok: false,
@@ -1359,7 +1435,8 @@
           : result.failureKind === "FOLLOWER_SCAN_CANCELLED"
             ? "粉丝快照已取消"
             : "粉丝快照更新失败",
-        AUTO_STATUS_DURATION_MS
+        AUTO_STATUS_DURATION_MS,
+        run.ownerUid
       );
       refreshOpenToolkitHome();
       return;
@@ -1373,6 +1450,7 @@
       "p",
       "第 1 / 2 步：正在读取可见关注（关系雷达），请保持页面打开。"
     );
+    stageDesc.setAttribute("role", "status");
     const stage1Note = createElement("p", "", "wfr-muted");
     stage1Note.hidden = true;
     body.append(stageDesc, createElement("div", null, "wfr-progress"), stage1Note);
@@ -1553,7 +1631,7 @@
     let cancelledFlag = false;
 
     updateRunning = true;
-    try {
+    async function scanBoth() {
       try {
         radarResult = await performUpdate(
           (progress) => {
@@ -1625,6 +1703,15 @@
           cancelledFlag = cancelledFlag || allCancelRequested;
         }
       }
+      return { ok: true };
+    }
+
+    try {
+      const locked = await withRelationshipTaskLock(run.ownerUid, scanBoth);
+      if (!locked.ok) {
+        radarResult = locked;
+        followerSkippedReason = "RADAR_FAILED";
+      }
     } finally {
       updateRunning = false;
       followerUpdateRunning = false;
@@ -1668,7 +1755,7 @@
       } else {
         launcherText = "一键全部更新失败";
       }
-      setLauncherStatus(launcherText, AUTO_STATUS_DURATION_MS);
+      setLauncherStatus(launcherText, AUTO_STATUS_DURATION_MS, run.ownerUid);
       refreshOpenToolkitHome();
       return;
     }
@@ -2112,7 +2199,7 @@
       filterEventsAndSync();
     }
     typeSelect.addEventListener("change", resetFilteredList);
-    search.addEventListener("input", resetFilteredList);
+    onCommittedInput(search, resetFilteredList);
     bindLoadMore(moreButton, list, () => {
       shownLimit += FRIEND_NOTES_PAGE_SIZE;
       for (const event of matching.slice(renderedCards.size, shownLimit)) {

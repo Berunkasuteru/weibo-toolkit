@@ -85,7 +85,7 @@
   }
 
   function rollUsageStateToDate(state, dateKey, nowValue = Date.now()) {
-    if (state.currentDay.date === dateKey) return state;
+    if (state.currentDay.date >= dateKey) return state;
     const days = {
       ...state.days,
       [state.currentDay.date]: {
@@ -187,22 +187,30 @@
     }
   }
 
-  function persistUsageState(ownerUid, state) {
+  function persistUsageState(ownerUid, state, previousRaw) {
     if (!isValidUsageState(state)) {
       return { ok: false, failureKind: "PERSISTENCE_ERROR" };
     }
+    const key = usageStorageKey(ownerUid);
+    let raw;
+    let writeError;
     try {
-      const raw = JSON.stringify(state);
-      GM_setValue(usageStorageKey(ownerUid), raw);
-      return GM_getValue(usageStorageKey(ownerUid), null) === raw
-        ? { ok: true, state, raw }
-        : { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
+      raw = JSON.stringify(state);
+      if (raw === previousRaw) return { ok: true, state, raw };
+      GM_setValue(key, raw);
     } catch (error) {
-      return {
-        ok: false,
-        failureKind: "PERSISTENCE_ERROR",
-        errorName: error && error.name ? String(error.name) : "Error",
-      };
+      if (!raw) return { ok: false, failureKind: "PERSISTENCE_ERROR" };
+      writeError = error;
+    }
+    // A write can land before the manager reports an error. Always verify
+    // the bytes under the same lock before deciding whether to retry.
+    try {
+      const actual = GM_getValue(key, null);
+      if (actual === raw) return { ok: true, state, raw };
+      if (actual !== previousRaw) return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
+      return { ok: false, failureKind: "PERSISTENCE_ERROR", errorName: writeError?.name };
+    } catch (error) {
+      return { ok: false, failureKind: "PERSISTENCE_ERROR", errorName: error?.name, unverifiedRaw: raw };
     }
   }
 
@@ -242,14 +250,69 @@
     }
   }
 
+  // A reset can replace the same bytes, or leave storage empty. Its counter
+  // lives outside the backup so a tab opened before it can discard stale deltas.
+  function readUsageGeneration(ownerUid) {
+    try {
+      const value = GM_getValue("weiboToolkit.usageGeneration.v1." + ownerUid, 0);
+      return Number.isSafeInteger(value) && value >= 0 ? value : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Caller holds the usage lock. Publish the new generation before replacing
+  // the data, including a deletion. Undo it only on a proven clean failure.
+  function replaceUsageRaw(ownerUid, nextRaw, previousRaw, expectedGeneration) {
+    const key = usageStorageKey(ownerUid);
+    const generationKey = "weiboToolkit.usageGeneration.v1." + ownerUid;
+    const before = readUsageGeneration(ownerUid);
+    if (before === null || !Number.isSafeInteger(before + 1)) {
+      return { ok: false, failureKind: "STORAGE_ERROR" };
+    }
+    if (expectedGeneration !== undefined && before !== expectedGeneration) {
+      return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
+    }
+    try {
+      GM_setValue(generationKey, before + 1);
+      if (readUsageGeneration(ownerUid) === before + 1) {
+        if (nextRaw === null) GM_deleteValue(key);
+        else GM_setValue(key, nextRaw);
+        if (GM_getValue(key, null) === nextRaw) return { ok: true };
+      }
+    } catch (_) {
+      // A throwing write can have landed. Read once before deciding to roll back.
+    }
+    try {
+      const observed = GM_getValue(key, null);
+      if (restoreValueToken({}, observed) !== restoreValueToken({}, previousRaw)) {
+        return { ok: false, failureKind: "PERSISTENCE_ERROR", outcomeUnknown: true };
+      }
+      // The generation write can land even when its verification failed.
+      // Only undo our own generation, with unchanged statistics under lock.
+      if (readUsageGeneration(ownerUid) === before + 1) {
+        if (before === 0) GM_deleteValue(generationKey);
+        else GM_setValue(generationKey, before);
+      }
+    } catch (_) {
+      return { ok: false, failureKind: "PERSISTENCE_ERROR", outcomeUnknown: true };
+    }
+    return { ok: false, failureKind: "PERSISTENCE_ERROR", outcomeUnknown: readUsageGeneration(ownerUid) !== before };
+  }
+
   function reloadUsageStateAfterRestore(ownerUid) {
-    if (usageRuntimeOwnerUid !== ownerUid) return;
+    if (usageRuntimeOwnerUid !== ownerUid) return false;
+    const generation = readUsageGeneration(ownerUid);
     const loaded = loadUsageState(ownerUid);
-    if (!loaded.ok) return;
+    if (generation === null || !loaded.ok) return false;
     usageState = loaded.state;
-    usagePendingActiveSeconds = 0;
-    usagePendingPostIds.clear();
+    usageGeneration = generation;
+    usagePending = { activeSeconds: 0, postIds: new Set() };
+    usageSessionActiveSeconds = 0;
+    usageSessionPostIds.clear();
+    usageLastHeartbeatMonotonic = usageMonotonicNow();
     syncUsageCorner();
+    return true;
   }
 
   function usageMonotonicNow() {
@@ -281,59 +344,100 @@
 
   async function flushUsageState() {
     if (usageFlushInFlight !== null) return await usageFlushInFlight;
+    if (usagePreviewOwnerUid !== null && usagePreviewOwnerUid === usageRuntimeOwnerUid) {
+      return { ok: true, deferred: true };
+    }
     if (
       usageRuntimeOwnerUid === null ||
       usageState === null ||
-      (usagePendingActiveSeconds <= 0 && usagePendingPostIds.size === 0)
+      (usagePending.activeSeconds <= 0 && usagePending.postIds.size === 0)
     ) {
       return { ok: true, state: usageState };
     }
     const ownerUid = usageRuntimeOwnerUid;
-    const pendingDate = usageState.currentDay.date;
-    const activeSnapshot = usagePendingActiveSeconds;
-    const postSnapshot = [...usagePendingPostIds];
+    const generation = usageGeneration;
+    // Keep the original owner's bucket live until the lock is granted.
+    // More events for this day can arrive while another tab holds the lock.
+    const pending = usagePending;
+    const day = usageState.currentDay;
+    const pendingDate = day.date;
     usageFlushInFlight = withUsageStateLock(ownerUid, async () => {
-      const loaded = loadUsageState(ownerUid);
-      if (!loaded.ok || loaded.state.currentDay.date !== pendingDate) {
-        return loaded.ok
-          ? { ok: false, failureKind: "CONCURRENT_MODIFICATION" }
-          : loaded;
+      const current = readUsageGeneration(ownerUid);
+      if (current === null) return { ok: false, failureKind: "STORAGE_ERROR" };
+      if (current !== generation) return { ok: true, replaced: true };
+      // Read before rolling forward: the pending deltas belong to the date
+      // captured above, even when this lock is granted after midnight.
+      const loaded = loadUsageStateForBackup(ownerUid);
+      if (!loaded.ok) return loaded;
+      // IDs already merge as a set. Seconds are additive: if readback was
+      // unavailable, consume only the interval now verified on disk.
+      if (pending.unverified?.raw === loaded.raw) {
+        pending.activeSeconds = Math.max(0, pending.activeSeconds - pending.unverified.seconds);
       }
-      const merged = mergeUsagePendingIntoState(
-        loaded.state,
-        activeSnapshot,
-        postSnapshot
-      );
-      return persistUsageState(ownerUid, merged);
+      pending.unverified = null;
+      const now = Date.now();
+      const today = usageLocalDateKey(now);
+      let state = loaded.state || emptyUsageState(pendingDate);
+      if (state.currentDay.date <= pendingDate) {
+        state = rollUsageStateToDate(state, pendingDate, now);
+        state = mergeUsagePendingIntoState(state, pending.activeSeconds, pending.postIds);
+      } else if (pendingDate >= usageRetentionCutoff(now)) {
+        // Another tab archived the day. Only counts survive, so two sets
+        // cannot be unioned exactly. Keep the known lower bound rather than
+        // double-counting a post both tabs saw.
+        const archived = state.days[pendingDate];
+        state.days[pendingDate] = {
+          activeSeconds: Math.min(86400, (archived?.activeSeconds || 0) + pending.activeSeconds),
+          uniquePosts: Math.max(archived?.uniquePosts || 0, day.uniquePostIds.length),
+        };
+      }
+      const written = persistUsageState(ownerUid, rollUsageStateToDate(state, today, now), loaded.raw);
+      if (written.unverifiedRaw) {
+        pending.unverified = { raw: written.unverifiedRaw, seconds: pending.activeSeconds };
+      }
+      if (written.ok && usageRuntimeOwnerUid === ownerUid && usagePending === pending) {
+        // Adopt the new day and consume the deltas together, before yielding.
+        pending.activeSeconds = 0;
+        pending.postIds.clear();
+        usageState = written.state;
+      }
+      return written;
     });
     const result = await usageFlushInFlight;
     usageFlushInFlight = null;
-    if (result.ok && usageRuntimeOwnerUid === ownerUid) {
-      usagePendingActiveSeconds = Math.max(
-        0,
-        usagePendingActiveSeconds - activeSnapshot
-      );
-      for (const postId of postSnapshot) usagePendingPostIds.delete(postId);
-      usageState = mergeUsagePendingIntoState(
-        result.state,
-        usagePendingActiveSeconds,
-        usagePendingPostIds
-      );
+    if (result.ok && usageRuntimeOwnerUid === ownerUid && usagePending === pending) {
+      if (result.replaced) {
+        return reloadUsageStateAfterRestore(ownerUid)
+          ? { ok: true, state: usageState }
+          : { ok: false, failureKind: "STORAGE_ERROR" };
+      }
       syncUsageCorner();
     }
     return result;
   }
 
   async function ensureUsageCurrentDay(nowValue = Date.now()) {
-    if (usageState === null) return false;
+    if (usageState === null || usagePreviewOwnerUid === usageRuntimeOwnerUid) return false;
+    const generation = readUsageGeneration(usageRuntimeOwnerUid);
+    if (generation === null) return false;
+    if (generation !== usageGeneration && !reloadUsageStateAfterRestore(usageRuntimeOwnerUid)) return false;
     const dateKey = usageLocalDateKey(nowValue);
     if (dateKey === null) return false;
     if (usageState.currentDay.date === dateKey) return true;
+    const pending = usagePending;
     const flushed = await flushUsageState();
-    if (!flushed.ok || usagePendingActiveSeconds > 0 || usagePendingPostIds.size) {
+    if (!flushed.ok || usageState === null || pending !== usagePending ||
+        pending.activeSeconds > 0 || pending.postIds.size) {
       return false;
     }
-    usageState = rollUsageStateToDate(usageState, dateKey, nowValue);
+    // The no-pending path did not need a write. It must still adopt a day
+    // that another tab may already have started.
+    if (usageState.currentDay.date !== dateKey) {
+      const current = loadUsageState(usageRuntimeOwnerUid, nowValue);
+      if (!current.ok || current.state.currentDay.date !== dateKey) return false;
+      usageState = current.state;
+    }
+    syncUsageCorner();
     return true;
   }
 
@@ -347,17 +451,7 @@
 
   function extractUsagePostId(card) {
     if (!card || !hasClass(card, "wbpro-scroller-item")) return null;
-    const article = elementChildren(card).find(
-      (child) => child.tagName === "ARTICLE"
-    );
-    if (!article) return null;
-    const articleBody = elementChildren(article).find(
-      (child) => child.tagName === "DIV"
-    );
-    if (!articleBody) return null;
-    const header = elementChildren(articleBody).find(
-      (child) => child.tagName === "HEADER"
-    );
+    const header = resolvePageFeedPromotionHeader(card);
     if (!header) return null;
     const stack = [header];
     while (stack.length > 0) {
@@ -401,7 +495,7 @@
 
   function registerUsageCard(card) {
     if (!card || !usageIntersectionObserver) return;
-    const postId = extractUsagePostId(card);
+    const postId = hasClass(card, LATEST_RECOMMENDED_HIDDEN_CLASS) ? null : extractUsagePostId(card);
     const existing = usageCardStates.get(card);
     if (postId === null) {
       if (existing) {
@@ -448,8 +542,14 @@
       teardownUsageFeedTracking();
       return;
     }
+    if (findLatestFeedRoot() !== usageFeedRoot) {
+      installUsageFeedTrackingForRoute();
+      return;
+    }
+    if (!usageFeedRoot) return;
     const cards = new Set();
     for (const mutation of mutations) {
+      if (!usageFeedRoot.contains(mutation.target)) continue;
       collectUsageCards(mutation.target, cards);
       for (const node of mutation.addedNodes || []) collectUsageCards(node, cards);
     }
@@ -478,7 +578,11 @@
   function isUsageCardStillHalfVisible(card) {
     if (!card || typeof card.getBoundingClientRect !== "function") return false;
     const rect = card.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    if (!rect || rect.width <= 1 || rect.height <= 1) return false;
+    if (typeof getComputedStyle === "function") {
+      const style = getComputedStyle(card);
+      if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") return false;
+    }
     const viewportWidth =
       typeof window !== "undefined" && Number.isFinite(window.innerWidth)
         ? window.innerWidth
@@ -511,7 +615,9 @@
     if (!usageEnabledPreference || !isValidUsagePostId(postId)) return false;
     const owner = determineCurrentUid();
     if (!owner.ok || owner.uid !== usageRuntimeOwnerUid) return false;
-    if (!(await ensureUsageCurrentDay())) return false;
+    if (!(await ensureUsageCurrentDay()) || !usageEnabledPreference ||
+        owner.uid !== usageRuntimeOwnerUid || !isCurrentOwner(owner.uid) ||
+        usagePreviewOwnerUid === owner.uid) return false;
     noteUsageActivity();
     let changed = false;
     if (!usageSessionPostIds.has(postId)) {
@@ -520,7 +626,7 @@
     }
     if (!usageState.currentDay.uniquePostIds.includes(postId)) {
       usageState.currentDay.uniquePostIds.push(postId);
-      usagePendingPostIds.add(postId);
+      usagePending.postIds.add(postId);
       changed = true;
     }
     if (changed) syncUsageCorner();
@@ -539,6 +645,8 @@
       !cardState ||
       cardState.postId !== capturedPostId ||
       cardState.visibleRatio < USAGE_POST_VISIBILITY_RATIO ||
+      document.visibilityState !== "visible" ||
+      hasClass(card, LATEST_RECOMMENDED_HIDDEN_CLASS) ||
       card.isConnected === false ||
       !usageFeedRoot ||
       !usageFeedRoot.contains(card) ||
@@ -559,7 +667,8 @@
           ? entry.intersectionRatio
           : 0;
       clearUsageCardDwell(cardState);
-      if (cardState.visibleRatio >= USAGE_POST_VISIBILITY_RATIO) {
+      if (cardState.visibleRatio >= USAGE_POST_VISIBILITY_RATIO &&
+          !hasClass(entry.target, LATEST_RECOMMENDED_HIDDEN_CLASS)) {
         const capturedPostId = cardState.postId;
         cardState.dwellTimer = setTimeout(
           () => finishUsageCardDwell(entry.target, capturedPostId),
@@ -591,14 +700,21 @@
   }
 
   function scheduleUsageFeedDiscovery() {
-    if (usageFeedDiscoveryTimer !== null || usageFeedDiscoveryCount >= 20) {
+    if (usageFeedDiscoveryTimer !== null) return;
+    if (usageFeedDiscoveryCount >= PAGE_FEED_ROOT_DISCOVERY_MAX_ATTEMPTS) {
+      if (typeof MutationObserver === "function") {
+        usageFeedObserver = observePageLayout(
+          () => findLatestFeedRoot() || document.querySelector(".homeWrap"),
+          installUsageFeedTrackingForRoute
+        );
+      }
       return;
     }
     usageFeedDiscoveryTimer = setTimeout(() => {
       usageFeedDiscoveryTimer = null;
       usageFeedDiscoveryCount += 1;
       installUsageFeedTrackingForRoute();
-    }, 250);
+    }, PAGE_FEED_ROOT_DISCOVERY_DELAY_MS);
   }
 
   function installUsageFeedTrackingForRoute() {
@@ -613,7 +729,16 @@
     const root = findLatestFeedRoot();
     if (!root) {
       teardownUsageFeedTracking(false);
-      scheduleUsageFeedDiscovery();
+      const host = document.querySelector?.(".homeWrap");
+      if (host && typeof MutationObserver === "function") {
+        usageFeedObserver = observeFeedDiscovery(host, () => {
+          if (findLatestFeedRoot() || document.querySelector(".homeWrap") !== host) {
+            installUsageFeedTrackingForRoute();
+          }
+        });
+      } else {
+        scheduleUsageFeedDiscovery();
+      }
       return false;
     }
     if (
@@ -635,16 +760,15 @@
       processUsageIntersections,
       { threshold: [0, USAGE_POST_VISIBILITY_RATIO, 1] }
     );
-    usageFeedObserver = new MutationObserver(scheduleUsageFeedMutations);
     for (const card of root.querySelectorAll(".wbpro-scroller-item")) {
       registerUsageCard(card);
     }
-    usageFeedObserver.observe(root, {
+    usageFeedObserver = observePageRegion(root, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["href", "data-index", "data-active"],
-    });
+      attributeFilter: ["id", "href", "data-index", "data-active", "class"],
+    }, scheduleUsageFeedMutations);
     return true;
   }
 
@@ -672,7 +796,9 @@
       usageState = null;
       return false;
     }
-    if (!(await ensureUsageCurrentDay())) return false;
+    if (!(await ensureUsageCurrentDay()) || !usageEnabledPreference ||
+        owner.uid !== usageRuntimeOwnerUid || !isCurrentOwner(owner.uid) ||
+        usagePreviewOwnerUid === owner.uid) return false;
     if (usageLastHeartbeatMonotonic === null) {
       usageLastHeartbeatMonotonic = nowMonotonic;
       return false;
@@ -691,13 +817,13 @@
       usageState.currentDay.activeSeconds + addedSeconds
     );
     usageSessionActiveSeconds += addedSeconds;
-    usagePendingActiveSeconds += addedSeconds;
+    usagePending.activeSeconds += addedSeconds;
     syncUsageCorner();
     return true;
   }
 
   function scheduleUsageHeartbeat() {
-    if (usageHeartbeatTimer !== null || !usageEnabledPreference) return;
+    if (usageHeartbeatTimer !== null || !usageEnabledPreference || usageRuntimeOwnerUid === null) return;
     usageHeartbeatTimer = setTimeout(async () => {
       usageHeartbeatTimer = null;
       await runUsageHeartbeat();
@@ -706,7 +832,7 @@
   }
 
   function scheduleUsageFlush() {
-    if (usageFlushTimer !== null || !usageEnabledPreference) return;
+    if (usageFlushTimer !== null || !usageEnabledPreference || usageRuntimeOwnerUid === null) return;
     usageFlushTimer = setTimeout(async () => {
       usageFlushTimer = null;
       await flushUsageState();
@@ -768,12 +894,14 @@
       if (fromUserAction) noteUsageActivity();
       return { ok: true };
     }
+    const generation = readUsageGeneration(owner.uid);
+    if (generation === null) return { ok: false, failureKind: "STORAGE_ERROR" };
     const loaded = loadUsageState(owner.uid);
     if (!loaded.ok) return loaded;
+    usageGeneration = generation;
     usageRuntimeOwnerUid = owner.uid;
     usageState = loaded.state;
-    usagePendingActiveSeconds = 0;
-    usagePendingPostIds = new Set();
+    usagePending = { activeSeconds: 0, postIds: new Set() };
     usageLastHeartbeatMonotonic = usageMonotonicNow();
     usageLastActivityMonotonic = Number.NEGATIVE_INFINITY;
     if (usageSessionOwnerUid !== owner.uid) {
@@ -863,6 +991,7 @@
 
   function syncPageRouteFeatures() {
     maybeNormalizeHomeToLatest();
+    syncSidebarCards();
     installLatestFeedRecommendationFilter();
     ensureProfileExtras();
     ensureProfileFriendNotes();
@@ -887,25 +1016,29 @@
       return;
     }
     let routeWindow;
+    let routeHistory;
     try {
       routeWindow =
         typeof unsafeWindow !== "undefined" && unsafeWindow
           ? unsafeWindow
           : window;
+      routeHistory = routeWindow.history;
     } catch (_) {
       return;
     }
-    const routeHistory = routeWindow && routeWindow.history;
-    if (!routeHistory) return;
     pageRouteHookInstalled = true;
     for (const method of ["pushState", "replaceState"]) {
-      const original = routeHistory[method];
-      if (typeof original !== "function") continue;
-      routeHistory[method] = function (...args) {
-        const result = original.apply(this, args);
-        schedulePageRouteSync();
-        return result;
-      };
+      try {
+        const original = routeHistory?.[method];
+        if (typeof original !== "function") continue;
+        routeHistory[method] = function (...args) {
+          const result = original.apply(this, args);
+          schedulePageRouteSync();
+          return result;
+        };
+      } catch (_) {
+        // A host can freeze either method. Keep the other hook and popstate.
+      }
     }
     if (typeof routeWindow.addEventListener === "function") {
       routeWindow.addEventListener("popstate", schedulePageRouteSync);

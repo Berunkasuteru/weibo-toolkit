@@ -6,6 +6,8 @@ const {
   radarKey,
   followerKey,
   createSharedBrowser,
+  createFakeDocument,
+  findButton,
   openTab,
 } = require("./friend-notes-fixture");
 
@@ -197,14 +199,375 @@ function onGrant(browser, lockName, occurrence, action) {
     if (previous) await previous(name);
     if (name !== lockName) return;
     seen += 1;
-    if (seen === occurrence) action();
+    if (seen === occurrence) await action();
   };
 }
 
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function restoreView(browser, context = {}) {
+  const { document, MutationObserver } = createFakeDocument();
+  const tab = openTab(browser, [
+    ...NAMES, "restoreBackup", "closePanel", "anyRelationshipTaskBusy", "shouldProtectPageUnload",
+    "restoreBlockedByRunningOperation", "flushUsageState", "recordQualifiedUsagePost",
+    "startMeter: () => { usageEnabledPreference = true; return startUsageTracking(true); }",
+    "useFile: (picker) => { selectBackupFile = picker; }",
+    "init: () => { pageCleanupPreferences = loadPageCleanupPreferences(); }",
+    "saveCurrentBackup", "exportBackup", "ensureProfileExtras", "showToolkitHome", "showUsageStatistics",
+    "prepareHome: (uid, other) => { pageCleanupPreferences.showProfileExtras = true; unseenManualRadarResult = unseenManualAllResult = { ownerUid: uid }; unseenManualFollowerResult = { ownerUid: other }; lastManualUpdateByOwner.set(uid, {}); lastManualUpdateByOwner.set(other, {}); }",
+    "currentHome: () => [activeProfileContext, unseenManualRadarResult, unseenManualAllResult, unseenManualFollowerResult, lastManualUpdateByOwner]",
+  ], { ownerUid: OWNER, context: {
+    document, MutationObserver, window: { addEventListener() {}, removeEventListener() {} },
+    setTimeout: () => 1, clearTimeout: () => {}, ...context,
+  } });
+  tab.location.pathname = "/settings";
+  tab.product.init();
+  tab.product.useFile(async () => ({ text: async () => v4File() }));
+  return { tab, p: tab.product, root: document.body };
+}
+
+async function damagedValuesRoundTrip() {
+  for (const failLast of [true, false]) {
+    const browser = createSharedBrowser();
+    const follower = { damaged: [42] };
+    const notes = ["old"];
+    setCurrent(browser, R_CURRENT, follower, notes);
+    const { p, root } = restoreView(browser);
+    if (failLast) {
+      p.useFile(async () => ({ text: async () => v4File({ followerState: null, friendNotes: null }) }));
+      browser.writeBehavior = (key) => key === USAGE_KEY ? "throw" : undefined;
+    }
+    await p.restoreBackup();
+    const preview = root.textContent;
+    await findButton(root, "确认完整替换").click();
+    if (failLast) {
+      assert(root.textContent.includes("此前写入的全部数据均已回退") &&
+        JSON.stringify(stored(browser, followerKey(OWNER))) === JSON.stringify(follower) &&
+        JSON.stringify(stored(browser, notesKey(OWNER))) === JSON.stringify(notes),
+        "a verified rollback restores damaged values with their original types");
+    } else {
+      assertStored(browser, R_BACKUP, F_BACKUP, N_BACKUP, "restore over non-string damage");
+    }
+    assert(preview.includes("当前友人档案数无法读取") && preview.includes("当前粉丝快照记录数无法读取"),
+      "corrupt data is not previewed as absent");
+  }
+}
+
+async function previewSurvivesExport() {
+  const browser = createSharedBrowser();
+  setCurrent(browser, R_CURRENT, F_CURRENT, N_CURRENT, V4_FULL_DOMAINS);
+  let finish;
+  const window = {
+    showSaveFilePicker: async () => ({ createWritable: async () => ({
+      write: () => new Promise((resolve) => { finish = resolve; }), close: async () => {},
+    }) }),
+  };
+  const { p, root } = restoreView(browser, { window });
+  await p.restoreBackup();
+  const save = findButton(root, "先备份当前数据");
+  const confirm = findButton(root, "确认完整替换");
+  const saving = save.click();
+  await tick();
+  assert(finish && save.disabled && confirm.disabled, "no restore can race the safety export");
+  finish();
+  await saving;
+  await tick();
+  assert(root.contains(confirm) && !save.disabled && !confirm.disabled && root.textContent.includes("已保存"),
+    "a successful safety export returns to the intact preview");
+  assert(root.textContent.includes("当前使用统计2 天") && root.textContent.includes("备份使用统计2 天"),
+    "preview counts both archived days and the current day on each side");
+  assert(root.textContent.includes("当前粉丝移除记录数1") && root.textContent.includes("当前主页访问记录数1"),
+    "preview compares existing local data before replacement");
+  p.closePanel();
+  await confirm.click();
+  assert(browser.writes.length === 0, "detached restore confirmation is inert");
+}
+
+async function backupFinishesAfterNavigation() {
+  for (const action of ["read", "write"]) {
+    const browser = createSharedBrowser();
+    setCurrent(browser);
+    let fail;
+    let exported;
+    const window = {
+      addEventListener() {}, removeEventListener() {},
+      showSaveFilePicker: async () => ({ createWritable: async () => ({
+        write: (json) => new Promise((_, reject) => { exported = JSON.parse(json); fail = reject; }),
+        abort: async () => {},
+      }) }),
+    };
+    const { p, root } = restoreView(browser, { window });
+    p.useFile(async () => ({ text: () => new Promise((_, reject) => { fail = reject; }) }));
+    assert(p.startMeter().ok && await p.recordQualifiedUsagePost("Recent"), "activity before export");
+    const pending = action === "read" ? p.restoreBackup() : p.exportBackup();
+    await tick();
+    p.showToolkitHome();
+    const home = root.querySelector(".wfr-home");
+    assert(home && fail, action + " has started before navigation");
+    fail(new Error("file unavailable"));
+    await pending;
+    assert(root.contains(home), "late " + action + " errors cannot replace the next screen");
+    if (action === "write") {
+      assert(exported.usageState?.currentDay.uniquePostIds.includes("Recent"),
+        "the exported file includes activity still waiting for the next scheduled flush");
+    }
+  }
+}
+
+async function duplicateRestoreDuringSelection() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const { p, root } = restoreView(browser);
+  p.showToolkitHome();
+  let finish;
+  p.useFile(() => new Promise((resolve) => { finish = resolve; }));
+  const pending = p.restoreBackup();
+  await p.restoreBackup();
+  finish({ text: async () => v4File() });
+  await pending;
+  assert(root.textContent.includes("确认完整替换"), "a double click does not invalidate the original selection");
+}
+
+async function largeFileDeclinedBeforeRead() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  let asked = false;
+  let read = false;
+  const { p, root } = restoreView(browser, { window: {
+    confirm() { asked = true; return false; },
+  } });
+  p.showToolkitHome();
+  p.useFile(async () => ({ size: 32 * 1024 * 1024 + 1, text: async () => { read = true; return v4File(); } }));
+  await p.restoreBackup();
+  assert(asked && !read && !browser.writes.length && root.querySelector(".wfr-home") && !p.restoreBlockedByRunningOperation(),
+    "declining a large file avoids decoding it and releases the picker without changing the current panel");
+}
+
+async function pickingFileRechecksOwner() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const { tab, p, root } = restoreView(browser);
+  let calls = 0;
+  let finish;
+  p.useFile(async () => {
+    calls += 1;
+    return { text: () => new Promise((resolve) => { finish = resolve; }) };
+  });
+  const first = p.restoreBackup();
+  await tick();
+  const second = p.restoreBackup();
+  await tick();
+  assert(calls === 1, "opening a file is not reentrant");
+  tab.ownerUid = OTHER_OWNER;
+  finish(v4File());
+  await Promise.all([first, second]);
+  assert(!root.textContent.includes("确认完整替换") && browser.writes.length === 0,
+    "account changes while reading the file invalidate the preview");
+}
+
+async function restoreExcludesBackgroundWrites() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const { p, root } = restoreView(browser);
+  assert(p.startMeter().ok, "usage tracking started");
+  await p.restoreBackup();
+  await p.recordQualifiedUsagePost("Draft01");
+  await p.flushUsageState();
+  assert(!browser.storage.has(USAGE_KEY), "local timer cannot invalidate the preview");
+  let guarded = false;
+  onGrant(browser, FOLLOWER_LOCK, 1, () => {
+    guarded = p.anyRelationshipTaskBusy() && p.restoreBlockedByRunningOperation() && p.shouldProtectPageUnload();
+  });
+  await findButton(root, "确认完整替换").click();
+  assert(guarded && root.textContent.includes("备份已恢复"), "restore holds the busy and unload guards through all writes");
+  assert(!p.anyRelationshipTaskBusy() && !p.shouldProtectPageUnload(), "restore releases both guards");
+  assert(JSON.stringify(p.loadUsageStateForBackup(OWNER).state) === JSON.stringify(USAGE_BACKUP),
+    "restored meter contains no old pending data");
+}
+
+async function previewReleasesMeter() {
+  for (const outcome of ["cancel", "failed", "export failed"]) {
+    const browser = createSharedBrowser();
+    setCurrent(browser);
+    const { root, p } = restoreView(browser, {
+      window: { addEventListener() {}, removeEventListener() {}, showSaveFilePicker() { throw new Error("failed picker"); } },
+    });
+    assert(p.startMeter().ok && await p.recordQualifiedUsagePost("Before"), "meter has a pending post");
+    await p.restoreBackup();
+    assert(JSON.parse(stored(browser, USAGE_KEY)).currentDay.uniquePostIds.includes("Before"),
+      "statistics are flushed before the preview");
+    const confirm = findButton(root, "确认完整替换");
+    if (outcome === "failed") {
+      browser.writeBehavior = (key) => key === USAGE_KEY ? "throw" : undefined;
+      await confirm.click();
+      browser.writeBehavior = null;
+      assert(root.textContent.includes("均已回退") && !p.shouldProtectPageUnload(), "clean failure unlocks the preview");
+    } else {
+      if (outcome === "export failed") {
+        await findButton(root, "先备份当前数据").click();
+        assert(root.contains(confirm) && !confirm.disabled && root.textContent.includes("未能备份"),
+          "a failed export leaves the preview and its error available");
+      }
+      p.closePanel();
+    }
+    assert(await p.recordQualifiedUsagePost("After"), "counting resumed after " + outcome);
+    await p.flushUsageState();
+    assert(JSON.parse(stored(browser, USAGE_KEY)).currentDay.uniquePostIds.join() === "After,Before",
+      "the original statistics and the resumed meter are both retained");
+  }
+}
+
+async function homeAfterRestore() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const { p, tab, root } = restoreView(browser);
+  p.prepareHome(OWNER, OTHER_OWNER);
+  tab.location.pathname = "/u/3001";
+  tab.location.href = "https://weibo.com/u/3001";
+  p.ensureProfileExtras();
+  await tick();
+  const visits = () => browser.storage.get(VISITS_KEY)["3001"].count;
+  assert(visits() === 1, "one real profile visit before the restore");
+  await p.restoreBackup();
+  await findButton(root, "确认完整替换").click();
+  await tick();
+  const [profile, radar, all, other, history] = p.currentHome();
+  assert(profile?.visit.count === 9 && visits() === 9, "restored profile counts refresh without recording a new visit");
+  assert(!radar && !all && !history.has(OWNER) && other?.ownerUid === OTHER_OWNER && history.has(OTHER_OWNER),
+    "restore only invalidates old scan results belonging to the restored owner");
+}
+
+async function exportDuringRestore() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const { p, root } = restoreView(browser);
+  let picks = 0;
+  const other = restoreView(browser, { window: {
+    async showSaveFilePicker() { picks += 1; throw new Error("no file should be offered"); },
+  } }).p;
+  let blocked;
+  await p.restoreBackup();
+  onGrant(browser, FOLLOWER_LOCK, 1, async () => { blocked = await other.saveCurrentBackup(); });
+  await findButton(root, "确认完整替换").click();
+  assert(blocked?.failureKind === "UPDATE_ALREADY_RUNNING" && picks === 0 && root.textContent.includes("备份已恢复"),
+    "a second tab cannot export a mix of old and new domains during a restore");
+}
+
+async function lateConcurrentWrites() {
+  for (const rollingBack of [false, true]) {
+    const browser = createSharedBrowser();
+    setCurrent(browser);
+    const p = openTab(browser, NAMES, { ownerUid: OWNER }).product;
+    if (rollingBack) {
+      browser.writeBehavior = (key) => key === USAGE_KEY ? "throw" : undefined;
+      onGrant(browser, RADAR_LOCK, 2, () => browser.storage.set(followerKey(OWNER), F_NEWER));
+    } else {
+      onGrant(browser, USAGE_LOCK, 1, () => browser.storage.set(notesKey(OWNER), N_NEWER));
+    }
+    const result = await p.restoreValidatedBackup(p.validateBackupText(v4File(), OWNER), R_CURRENT,
+      F_CURRENT, N_CURRENT, p.readV4RestorePreviewTokens(OWNER).tokens);
+    assert(!result.ok && result.rollbackSucceeded === false &&
+      ["V4_DOMAIN_RESTORE_FAILED_PARTIAL", "RESTORE_STATE_UNCERTAIN"].includes(result.reason),
+      "a newer edit during a later lock prevents claims of complete restore or rollback");
+    assert(rollingBack ? stored(browser, followerKey(OWNER)) === F_NEWER : stored(browser, notesKey(OWNER)) === N_NEWER,
+      "the newer value survives the final integrity check");
+  }
+}
+
+async function meterFailuresStayLocal() {
+  for (const action of ["restore", "export", "clear"]) {
+    const browser = createSharedBrowser();
+    setCurrent(browser);
+    const { p, root } = restoreView(browser);
+    assert(p.startMeter().ok && await p.recordQualifiedUsagePost("Unsaved"), "new usage is pending");
+    if (action === "clear") await p.flushUsageState();
+    browser.writeBehavior = (key) => key === USAGE_KEY ? "throw" : undefined;
+    if (action === "clear") {
+      p.showUsageStatistics();
+      await findButton(root, "清空使用统计").click();
+      await findButton(root, "确认清空").click();
+    } else if (action === "export") await p.exportBackup();
+    else await p.restoreBackup();
+    assert(root.textContent.includes("使用统计") && !root.textContent.includes("首次快照") &&
+      !root.textContent.includes("确认完整替换") && stored(browser, radarKey(OWNER)) === R_CURRENT,
+      action + ": a meter write error must not suggest damage to the relationship snapshot");
+    browser.writeBehavior = null;
+    await p.flushUsageState();
+    assert(JSON.parse(stored(browser, USAGE_KEY)).currentDay.uniquePostIds.join() === "Unsaved",
+      "failed preparation does not discard the pending post");
+  }
+}
+
+async function staleClearCannotUndoRestore() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const old = restoreView(browser);
+  assert(old.p.startMeter().ok && await old.p.recordQualifiedUsagePost("OldPost"), "meter opened before restore");
+  old.p.showUsageStatistics();
+  await findButton(old.root, "清空使用统计").click();
+  const clear = findButton(old.root, "确认清空");
+  const other = restoreView(browser);
+  await other.p.restoreBackup();
+  await findButton(other.root, "确认完整替换").click();
+  assert(other.root.textContent.includes("备份已恢复"), "the second tab restored the statistics");
+  await clear.click();
+  assert(stored(browser, USAGE_KEY) === JSON.stringify(USAGE_BACKUP) &&
+    old.root.textContent.includes("使用统计已变化"), "a stale confirmation cannot delete another tab's restored data");
+  old.p.showUsageStatistics();
+  assert(!old.root.textContent.includes("1 条不同微博"), "reopening the meter drops the invalidated tab session");
+  await findButton(old.root, "清空使用统计").click();
+  await findButton(old.root, "确认清空").click();
+  assert(!browser.storage.has(USAGE_KEY) && old.root.textContent.includes("使用统计已清空"), "a reviewed clear still works");
+}
+
+async function staleMeterCannotUndoRestore() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const old = restoreView(browser).p;
+  assert(old.startMeter().ok && await old.recordQualifiedUsagePost("OldPost"), "old tab has pending data");
+  const { p, root } = restoreView(browser);
+  await p.restoreBackup();
+  await findButton(root, "确认完整替换").click();
+  assert(root.textContent.includes("备份已恢复"), "v4 restore completed");
+  await old.flushUsageState();
+  assert(stored(browser, USAGE_KEY) === JSON.stringify(USAGE_BACKUP),
+    "a stale tab must not mix its pending statistics into the restored data");
+  assert(await old.recordQualifiedUsagePost("NewPost"), "new usage remains countable");
+  await old.flushUsageState();
+  assert(JSON.parse(stored(browser, USAGE_KEY)).currentDay.uniquePostIds.join() === "NewPost",
+    "the stale page continues from the restored statistics");
+}
+
 (async () => {
+  await damagedValuesRoundTrip();
+  await pickingFileRechecksOwner();
+  await largeFileDeclinedBeforeRead();
+  await duplicateRestoreDuringSelection();
+  await backupFinishesAfterNavigation();
+  await previewSurvivesExport();
+  await restoreExcludesBackgroundWrites();
+  await staleMeterCannotUndoRestore();
+  await staleClearCannotUndoRestore();
+  await meterFailuresStayLocal();
+  await lateConcurrentWrites();
+  await homeAfterRestore();
+  await exportDuringRestore();
+  await previewReleasesMeter();
   const browser = createSharedBrowser();
   const tab = openTab(browser, NAMES, { ownerUid: OWNER });
   const { validateBackupText: validate, restoreValidatedBackup: restore } = tab.product;
+
+  const extra = JSON.parse(v4File());
+  extra.state.events[0].previous.extra = "unused";
+  extra.followerState.custom = { unrelated: [1] };
+  extra.friendNotes.notes["3001"].extra = true;
+  extra.usageState.currentDay.extra = [1, 2, 3];
+  extra.followerRemovalLog.entries[0].extra = "unused";
+  extra.profileVisits["3001"].extra = 123;
+  const sanitized = validate(JSON.stringify(extra), OWNER);
+  assert(sanitized.ok && !JSON.stringify(sanitized).includes('"extra"') &&
+    !sanitized.followerState.custom && sanitized.stateSerialized === R_BACKUP,
+    "only fields of the validated backup schema reach storage");
 
   // ---- Format contract ----------------------------------------------------
   assert(tab.product.BACKUP_VERSION === 4, "new backups are v4");
@@ -452,7 +815,21 @@ function onGrant(browser, lockName, occurrence, action) {
   duplicateRadar.events.push({ ...duplicateRadar.events[0], subjectUid: "9102" });
   const duplicateFollower = followerState("duplicate");
   duplicateFollower.events.push({ ...duplicateFollower.events[0], uid: "9103" });
+  const invalidDay = (fields) => v4File({
+    usageState: { ...USAGE_BACKUP, currentDay: { ...USAGE_BACKUP.currentDay, ...fields } },
+  });
+  const tooManyVisits = Object.fromEntries(
+    Array.from({ length: 2001 }, (_, i) => [String(i + 3000), { count: 1, lastVisitedAt: T }])
+  );
   const rejections = [
+    ["{", OWNER, "MALFORMED_JSON"],
+    ["[]", OWNER, "INVALID_TOP_LEVEL"],
+    [v4File({ ownerUid: "01001" }), OWNER, "INVALID_OWNER_UID"],
+    [v4File({ exportedAt: "not a date" }), OWNER, "INVALID_EXPORTED_AT"],
+    [invalidDay({ date: "2027-02-29" }), OWNER, "INVALID_USAGE_STATE"],
+    [invalidDay({ activeSeconds: 86401 }), OWNER, "INVALID_USAGE_STATE"],
+    [invalidDay({ uniquePostIds: ["AbCd12", "AbCd12"] }), OWNER, "INVALID_USAGE_STATE"],
+    [v4File({ profileVisits: tooManyVisits }), OWNER, "INVALID_PROFILE_VISITS"],
     [v4File({ state: duplicateRadar }), OWNER, "DUPLICATE_EVENT_ID"],
     [v4File({ followerState: duplicateFollower }), OWNER, "DUPLICATE_EVENT_ID"],
     [JSON.stringify(withoutNotes), OWNER, "MISSING_FRIEND_NOTES"],

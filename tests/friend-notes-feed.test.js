@@ -35,6 +35,7 @@ const NAMES = [
   "setPagePreferences: (value) => { pageCleanupPreferences = value; }",
   "feedRuntime: () => feedFriendNotes",
   "openCard: () => feedFriendNoteCard",
+  "shouldProtectPageUnload",
 ];
 
 const OWNER = "1001";
@@ -842,14 +843,21 @@ async function lifecycle() {
 
   // Feed root replaced.
   const oldScroller = view.feed.scroller;
-  view.feed.homeWrap.removeChild(oldScroller);
+  const observer = view.observers()[0];
+  assert(observer.targets.get(view.feed.homeWrap)?.childList, "the feed observes replacement of the scroller");
+  const container = view.document.createElement("section");
+  view.feed.homeWrap.append(container);
+  container.append(oldScroller);
+  observer.callback([{ target: view.feed.homeWrap, removedNodes: [oldScroller], addedNodes: [container] }]);
+  assert(observer.targets.get(container)?.childList, "a moved feed observes replacements at its new parent");
+  container.removeChild(oldScroller);
   const newScroller = view.document.createElement("div");
   newScroller.id = "scroller";
   newScroller.className = "vue-recycle-scroller";
-  view.feed.homeWrap.append(newScroller);
+  container.append(newScroller);
   view.feed.scroller = newScroller;
   const fresh = view.add({ uid: LAN, name: "阿岚Lan", index: 0 });
-  view.install();
+  observer.callback([{ target: container, addedNodes: [newScroller], removedNodes: [oldScroller] }]);
   assert(
     runtime().entries.size === 1 && view.hasNote(fresh),
     "after the root is replaced only cards of the new root carry entries"
@@ -1234,7 +1242,9 @@ async function cardPlacement() {
   let anchor = { left: 300, top: 160, bottom: 180, right: 348, width: 48, height: 20 };
   view.window.innerWidth = 1024;
   view.window.innerHeight = 400;
+  let measurements = 0;
   view.document.rectFor = (element) => {
+    measurements += 1;
     if (element.id === "wfr-feed-note-card") {
       return { left: 0, top: 0, right: 360, bottom: cardHeight, width: 360, height: cardHeight };
     }
@@ -1254,6 +1264,13 @@ async function cardPlacement() {
     `first open is placed inside the viewport: ${JSON.stringify(card.style)}`
   );
   assert(view.sizeObservers().length === 1, "the card's size is observed while it is open");
+  const beforeInnerScroll = measurements;
+  for (const { listener } of view.windowListeners("scroll")) {
+    listener({ type: "scroll", target: card.querySelector(".wfr-feed-note-card-body") });
+  }
+  assert(measurements === beforeInnerScroll && measurements > 0, "scroll inside the card skips anchor measurements");
+  view.fireWindow("scroll");
+  assert(measurements > beforeInnerScroll, "outer scroll still checks the anchor");
 
   // Content grows: view -> edit, tags, a conflict box.
   await findButton(card, "编辑").click();
@@ -1311,6 +1328,75 @@ async function cardPlacement() {
 
 // A draft whose entry is gone must stay reachable and must still be the same
 // draft: same input, same base version, same save target.
+async function draftWhileFeedIsReplaced() {
+  const view = openFeed(FEED_ONLY);
+  const node = view.add({ uid: LAN, name: "阿岚" });
+  view.install();
+  await view.entry(node).click();
+  await findButton(view.card(), "添加备注与标签").click();
+  const input = textarea(view.card());
+  input.value = "旧账号的草稿";
+  await input.dispatch("input");
+  view.tab.ownerUid = OTHER_OWNER;
+  view.feed.homeWrap.removeChild(view.feed.scroller);
+  view.install();
+  assert(!view.cards().length && view.tab.product.shouldProtectPageUnload(),
+    "a missing scroller cannot expose a docked draft to the next owner");
+  const discovery = view.observers()[0];
+  const shell = view.document.body;
+  assert(discovery.targets.get(shell)?.childList && !discovery.targets.get(shell).subtree,
+    "discovery notices a replaced host without watching the whole page");
+  shell.removeChild(view.feed.homeWrap);
+  const next = mountFeedSkeleton(view.document);
+  view.tab.ownerUid = OWNER;
+  discovery.callback([{ target: shell, addedNodes: [next.homeWrap] }]);
+  assert(textarea(view.card()) === input && view.observers()[0].targets.has(next.scroller),
+    "the original owner gets the editor back even when the discovery host itself was replaced");
+}
+
+async function routeDraftAndPageKeyboard() {
+  const view = openFeed(FEED_ONLY);
+  const node = view.add({ uid: LAN, name: "阿岚", index: 0 });
+  view.install();
+  view.window.innerWidth = 1000;
+  view.window.innerHeight = 700;
+  await view.entry(node).click();
+  const card = view.card();
+  await findButton(card, "添加备注与标签").click();
+  const field = textarea(card);
+  field.value = "切换页面仍然保留";
+  await field.dispatch("input");
+  view.tab.location.pathname = "/u/" + BO;
+  view.install();
+  assert(view.cards()[0] === card && card.classList.contains("wfr-feed-note-card-docked") &&
+    view.tab.product.shouldProtectPageUnload(), "a route change docks an unsaved feed draft");
+  const outside = view.document.createElement("input");
+  view.document.body.append(outside);
+  outside.focus();
+  const consumed = [];
+  const key = (target, value) => view.document.dispatch("keydown", {
+    target, key: value, preventDefault: () => consumed.push(value), stopPropagation: () => consumed.push("stop"),
+  });
+  await key(outside, "Tab");
+  await key(outside, "Escape");
+  assert(!consumed.length && view.document.activeElement === outside, "a docked card leaves page keys alone");
+  field.focus();
+  await key(field, "Escape");
+  assert(view.document.activeElement === field && !consumed.length, "Escape in the input stays with the editor");
+  view.tab.ownerUid = OTHER_OWNER;
+  view.install();
+  assert(!view.cards().length, "a draft is hidden from other owners");
+  view.tab.ownerUid = OWNER;
+  view.tab.location.pathname = "/";
+  view.install();
+  assert(textarea(view.card()).value === "切换页面仍然保留", "returning to the original owner restores the draft");
+  await findButton(view.card(), "保存").click();
+  assert(view.stored()[LAN].note === "切换页面仍然保留" && !view.stored()[BO], "saving targets the original author");
+  view.card().focus();
+  await key(view.card(), "Escape");
+  assert(!view.cards().length && consumed.join() === "Escape,stop", "a handled Escape closes only this card");
+}
+
 async function detachedDraft() {
   for (const how of ["recycled", "removed"]) {
     const view = openFeed(FEED_ONLY, {
@@ -1501,6 +1587,8 @@ async function iconOnlyEntryAndNoInlineLayout() {
   await switchesAndEntries();
   await clickBeforeReconcile();
   await cardPlacement();
+  await routeDraftAndPageKeyboard();
+  await draftWhileFeedIsReplaced();
   await detachedDraft();
   await iconOnlyEntryAndNoInlineLayout();
   authorIdentity();

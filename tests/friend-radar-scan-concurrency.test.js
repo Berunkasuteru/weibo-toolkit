@@ -1,7 +1,7 @@
 "use strict";
 
 const {
-  assert, radarKey, followerKey, createSharedBrowser, openTab, createFakeDocument, findButton,
+  assert, radarKey, followerKey, sessionHomeResponse, createSharedBrowser, openTab, createFakeDocument, findButton,
 } = require("./friend-notes-fixture");
 
 const OWNER = "1001";
@@ -31,14 +31,241 @@ const pageResponse = (screenName) => ({
     }),
 });
 
-// A tab whose single scan request is answered only when the test says so.
+// Existing pagination fixtures model a matching session by default.
+// Stale-tab tests below control the page and server accounts independently.
+function openScanTab(browser, names, options) {
+  const { fetch: list, ...context } = options.context;
+  const tab = openTab(browser, names, { ...options, context: {
+    ...context,
+    fetch: (href, init) => href === "https://weibo.com/"
+      ? sessionHomeResponse(tab.ownerUid) : list(href, init),
+  } });
+  return tab;
+}
+
+async function staleTabSession() {
+  for (const domain of ["radar", "followers"]) {
+    const browser = createSharedBrowser();
+    const radar = domain === "radar";
+    const key = radar ? radarKey(OWNER) : followerKey(OWNER);
+    const pending = "weiboToolkit.followerRemovalPending.v1." + OWNER;
+    const guard = "weiboToolkit.followerRemovalGuard.v1." + OWNER;
+    const requests = [];
+    let session = OWNER;
+    let switchDuringList = false;
+    const tab = openTab(browser, ["performUpdate", "performFollowerUpdate"], {
+      ownerUid: OWNER, context: {
+        AbortController,
+        setTimeout: (fn, ms) => setTimeout(fn, ms === 500 ? 0 : ms),
+        fetch(href, init) {
+          if (href === "https://weibo.com/") {
+            requests.push("session");
+            assert(init.method === "GET" && init.credentials === "same-origin" && init.cache === "no-store" &&
+              init.redirect === "manual" && init.signal, "session check is fresh, abortable and cannot follow a redirect");
+            return sessionHomeResponse(session);
+          }
+          const url = new URL(href);
+          requests.push("page");
+          assert(url.pathname === "/ajax/friendships/friends" && url.searchParams.get("uid") === OWNER,
+            "the request must never be retargeted to the other user");
+          if (switchDuringList) session = "1002";
+          // Both accounts follow the same person. Only the session reveals the switch.
+          if (radar || url.searchParams.get("page") === "1") return pageResponse(session === OWNER ? "原昵称" : "新昵称");
+          return { ...pageResponse(""), text: async () => JSON.stringify({
+            ok: 1, users: [], previous_cursor: 1, next_cursor: 0, next_page: 0, total_number: 1,
+          }) };
+        },
+      },
+    });
+    const run = () => radar ? tab.product.performUpdate() : tab.product.performFollowerUpdate();
+    const baseline = await run();
+    assert(baseline.ok && browser.storage.has(key), domain + ": establish a valid snapshot");
+    browser.storage.set(pending, JSON.stringify({ schemaVersion: 1, ownerUid: OWNER,
+      pending: { "2002": { confirmedAt: Date.now() } } }));
+    browser.storage.set(guard, JSON.stringify({ ownerUid: OWNER, uids: ["2003"], capturedAt: new Date().toISOString() }));
+    const before = [...browser.storage];
+    const writes = browser.writes.length;
+    for (const during of [false, true]) {
+      requests.length = 0;
+      session = during ? OWNER : "1002";
+      switchDuringList = during;
+      const result = await run();
+      assert(!result.ok && result.failureKind === "ACCOUNT_CHANGED_DURING_SCAN" && tab.ownerUid === OWNER,
+        domain + ": stale $CONFIG must not authorize a " + (during ? "mid-scan" : "pre-scan") + " account change");
+      assert(requests.join() === (during ? radar ? "session,page,session" : "session,page,page,session" : "session"),
+        domain + ": verify before collecting and again after the last page");
+      assert(browser.writes.length === writes && JSON.stringify([...browser.storage]) === JSON.stringify(before),
+        "no snapshots, events or removal markers can change under another session");
+    }
+  }
+}
+
+async function unreadableSession() {
+  const home = sessionHomeResponse(OWNER);
+  const html = await home.text();
+  const withBody = (body) => ({ ...home, text: async () => body });
+  const browser = createSharedBrowser();
+  let response;
+  let pages = 0;
+  const tab = openTab(browser, ["performUpdate", "performFollowerUpdate"], {
+    ownerUid: OWNER, context: { AbortController, fetch(href) {
+      if (href === home.url) return response;
+      pages += 1;
+      return pageResponse("不能使用旧页面的账号");
+    } },
+  });
+  for (response of [
+    { ...home, status: 403, ok: false }, { ...home, redirected: true },
+    { ...home, url: "https://other.invalid/" }, { ...home, headers: { get: () => "text/plain" } },
+    withBody("<html>登录验证</html>"), withBody(html.replace('"user"', '"other"')),
+    withBody(html.replace('"idstr":"1001"', '"idstr":"1002"')),
+    withBody(html.replace('"uid":"1001"', '"uid":"1002"')),
+    withBody(html.replace('"id":1001', '"id":null')), withBody(html + html),
+    withBody(html.replace('"id":1001', '"id":notJSON()')),
+    { ...home, text: async () => { throw new Error("failed while reading the body"); } },
+  ]) {
+    const result = await tab.product.performUpdate();
+    assert(!result.ok && !pages && !browser.writes.length, "never accept an unverified session or fall back to the page");
+  }
+  let checks = 0;
+  const after = openTab(browser, ["performFollowerUpdate"], { ownerUid: OWNER, context: {
+    AbortController, fetch(href) {
+      if (href === home.url) return ++checks === 1 ? home : withBody("<html>访客</html>");
+      return { ...pageResponse(""), text: async () => JSON.stringify({
+        ok: 1, users: [], previous_cursor: 0, next_cursor: 0, total_number: 0,
+      }) };
+    },
+  } });
+  const failed = await after.product.performFollowerUpdate();
+  assert(failed.failureKind === "SESSION_UNVERIFIED" && checks === 2 && !browser.writes.length,
+    "even a valid zero snapshot requires a verified session at the end");
+}
+
+async function cancelSessionCheck() {
+  for (const radar of [true, false]) {
+    for (const final of [false, true]) {
+      const browser = createSharedBrowser();
+      const cancel = new AbortController();
+      let checks = 0;
+      let pages = 0;
+      const tab = openTab(browser, ["performUpdate", "performFollowerUpdate"], { ownerUid: OWNER, context: {
+        AbortController, fetch(href, init) {
+          if (href !== "https://weibo.com/") {
+            pages += 1;
+            return radar ? pageResponse("取消") : { ...pageResponse(""), text: async () => JSON.stringify({
+              ok: 1, users: [], previous_cursor: 0, next_cursor: 0, total_number: 0,
+            }) };
+          }
+          if (++checks === 1 && final) return sessionHomeResponse(OWNER);
+          return { ...sessionHomeResponse(OWNER), text: () => new Promise((_, reject) => {
+            init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+            cancel.abort();
+          }) };
+        },
+      } });
+      const args = [() => cancel.signal.aborted, { cancelSignal: cancel.signal }];
+      const result = await (radar ? tab.product.performUpdate(null, null, ...args) : tab.product.performFollowerUpdate(null, ...args));
+      assert(result.failureKind === (radar ? "RADAR_SCAN_CANCELLED" : "FOLLOWER_SCAN_CANCELLED") &&
+        pages === Number(final) && !browser.writes.length, "cancellation during the session read stays a cancellation");
+    }
+  }
+}
+
+async function sessionBetweenStages() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  let checks = 0;
+  let lists = 0;
+  const tab = openTab(browser, ["updateAllNow"], { ownerUid: OWNER, context: {
+    AbortController, document, MutationObserver, fetch(href) {
+      if (href === "https://weibo.com/") return sessionHomeResponse(++checks <= 2 ? OWNER : "1002");
+      lists += 1;
+      return pageResponse("已验证的第一步");
+    },
+  } });
+  await tab.product.updateAllNow();
+  assert(checks === 3 && lists === 1 && browser.storage.has(radarKey(OWNER)) &&
+    !browser.storage.has(followerKey(OWNER)) && document.body.textContent.includes("一键全部更新部分完成") &&
+    document.body.textContent.includes("刷新微博"), "stage two cannot borrow stage one's identity");
+}
+
+async function automaticSessionCheck() {
+  for (const domain of ["friendRadar", "followerSnapshot"]) {
+    const browser = createSharedBrowser();
+    const radar = domain === "friendRadar";
+    const method = radar ? "checkAutomaticUpdate" : "checkAutomaticFollowerUpdate";
+    const prefix = "weiboToolkit." + domain;
+    browser.storage.set(prefix + ".autoInterval.v1." + OWNER, 24);
+    if (radar) browser.storage.set(radarKey(OWNER), JSON.stringify({
+      schemaVersion: 1, ownerUid: OWNER, events: [],
+      latestSnapshot: {
+        capturedAt: "2020-01-01T00:00:00.000Z", reportedTotal: 1, visibleCount: 1, unresolvedRelationCount: 0,
+        records: [{ uid: SUBJECT, screenName: "旧记录", following: true, followsMe: false, remark: "" }],
+      },
+    }));
+    let session = "1002";
+    let checks = 0;
+    let lists = 0;
+    const { document, MutationObserver } = createFakeDocument();
+    const tab = openTab(browser, [method, "installToolkitLauncher"], { ownerUid: OWNER, context: {
+      document, MutationObserver, AbortController, setTimeout: () => 1, clearTimeout() {},
+      fetch(href) {
+        if (href === "https://weibo.com/") {
+          checks += 1;
+          return sessionHomeResponse(session);
+        }
+        lists += 1;
+        session = "1002";
+        return radar ? pageResponse("新记录") : { ...pageResponse(""), text: async () => JSON.stringify({
+          ok: 1, users: [], previous_cursor: 0, next_cursor: 0, total_number: 0,
+        }) };
+      },
+    } });
+    const before = browser.storage.get(radar ? radarKey(OWNER) : followerKey(OWNER));
+    tab.product.installToolkitLauncher();
+    const stale = await tab.product[method]();
+    assert(stale.failureKind === "ACCOUNT_CHANGED_DURING_SCAN" && !lists && !browser.writes.length,
+      domain + ": a stale page cannot consume the real owner's automatic update cooldown");
+    assert(document.body.textContent.includes("刷新微博"), domain + ": a stale tab must tell the user how to recover");
+    session = OWNER;
+    const changed = await tab.product[method]();
+    const attempt = browser.storage.get(prefix + ".autoAttempt.v1." + OWNER);
+    const outcome = browser.storage.get(prefix + ".autoOutcome.v1." + OWNER);
+    assert(changed.failureKind === "ACCOUNT_CHANGED_DURING_SCAN" && lists === 1 && checks === 3 &&
+      browser.storage.get(radar ? radarKey(OWNER) : followerKey(OWNER)) === before &&
+      attempt && outcome?.attemptedAt === attempt && outcome.failureKind === changed.failureKind,
+      domain + ": a started scan keeps its own failure metadata but cannot overwrite the snapshot");
+    const retry = await tab.product[method]();
+    assert(retry.reason === "ATTEMPT_COOLDOWN" && checks === 3 && lists === 1, "cooldown still precedes network reads");
+  }
+}
+
+async function sessionReadTimeout() {
+  const browser = createSharedBrowser();
+  let expire;
+  const tab = openTab(browser, ["performUpdate"], { ownerUid: OWNER, context: {
+    AbortController, setTimeout(fn) { expire = fn; return fn; }, clearTimeout() { expire = null; },
+    fetch(href, init) {
+      assert(href === "https://weibo.com/", "timeout must precede every list request");
+      return new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("abort")));
+        expire();
+      });
+    },
+  } });
+  const result = await tab.product.performUpdate();
+  assert(result.reason === "REQUEST_TIMEOUT" && result.requestsMade === 0 && expire === null &&
+    !browser.writes.length, "a stalled identity request times out and releases its timer without touching the list");
+}
+
+// A tab whose list request is answered only when the test says so.
 function openScanningTab(browser) {
   let answer;
   const requested = new Promise((resolve) => {
     answer = resolve;
   });
   let pending;
-  const tab = openTab(browser, ["performUpdate", "loadState"], {
+  const tab = openScanTab(browser, ["performUpdate", "loadState"], {
     ownerUid: OWNER,
     context: {
       AbortController,
@@ -77,6 +304,175 @@ function openScanningTab(browser) {
 
 const storedState = (browser) => JSON.parse(browser.storage.get(radarKey(OWNER)));
 
+function followerScanner(browser, reply) {
+  return openScanTab(browser, [
+    "performFollowerUpdate", "loadFollowerState", "clearFollowerEvents", "isValidFollowerStoredSnapshot",
+    "recordConfirmedFollowerRemoval",
+  ], {
+    ownerUid: OWNER,
+    context: {
+      AbortController,
+      setTimeout: (fn, ms) => setTimeout(fn, ms === 500 ? 0 : ms),
+      fetch: async (url) => ({
+        ...pageResponse(""),
+        text: async () => JSON.stringify(await reply(Number(new URL(url).searchParams.get("page")))),
+      }),
+    },
+  });
+}
+
+function pageLockFallback() {
+  const browser = createSharedBrowser();
+  browser.locksAvailable = false;
+  const lockFrom = (origin) => openTab(browser, ["pageLockManager"], { ownerUid: OWNER, context: {
+    window: { location: { origin }, navigator: { locks: browser.lockManager } },
+  } }).product.pageLockManager();
+  assert(lockFrom("https://weibo.com") === browser.lockManager, "same-origin window locks remain usable through the wrapper");
+  assert(lockFrom("https://other.invalid") === null, "a lock from a different origin cannot protect this page");
+}
+
+function snapshotWriteReadback() {
+  const browser = createSharedBrowser();
+  const p = openTab(browser, ["persistState", "persistFollowerState"], { ownerUid: OWNER }).product;
+  for (const [key, save] of [[radarKey(OWNER), p.persistState], [followerKey(OWNER), p.persistFollowerState]]) {
+    browser.storage.set(key, "old");
+    browser.writeBehavior = () => "drop";
+    const dropped = save(OWNER, { test: true }, "old");
+    assert(!dropped.ok && dropped.failureKind === "PERSISTENCE_ERROR" && dropped.unchanged &&
+      browser.storage.get(key) === "old", "a silently dropped write is a verified storage failure");
+    browser.writeBehavior = () => {
+      browser.storage.set(key, "newer");
+      return "drop";
+    };
+    const raced = save(OWNER, { test: true }, "old");
+    assert(!raced.ok && raced.failureKind === "CONCURRENT_MODIFICATION" && browser.storage.get(key) === "newer",
+      "a different readback still signals a concurrent edit");
+  }
+}
+
+async function zeroFollowerEvidence() {
+  const browser = createSharedBrowser();
+  const empty = { ok: 1, users: [], previous_cursor: 0, next_cursor: 0, total_number: 0 };
+  let data = empty;
+  const { product: p } = followerScanner(browser, () => data);
+  const result = await p.performFollowerUpdate();
+  assert(result.ok && result.baselineCreated && result.requestsMade === 1 &&
+    result.snapshot.uniqueRecordCount === 0 && p.loadFollowerState(OWNER).ok,
+    "an explicit zero with terminal cursors is a usable empty baseline");
+  const original = browser.storage.get(followerKey(OWNER));
+  for (const change of [{ total_number: undefined }, { total_number: 5 }, { followers_count: 2 },
+    { previous_cursor: 1 }, { next_cursor: 1 }, { next_page: 2 }, { display_total_number: "bad" }, { has_filtered_fans: true },
+    { has_filtered_fans: 1 }, { use_sink_stragety: "true" }]) {
+    data = { ...empty, ...change };
+    assert(!(await p.performFollowerUpdate()).ok && browser.storage.get(followerKey(OWNER)) === original,
+      "a contradictory or unexplained empty page cannot replace the baseline");
+  }
+  const invalid = JSON.parse(original).latestSnapshot;
+  invalid.totalNumber = null;
+  assert(!p.isValidFollowerStoredSnapshot(invalid), "a backup needs the same zero evidence");
+}
+
+async function followerEventEditDuringScan() {
+  const browser = createSharedBrowser();
+  let duringRequest;
+  let fan = 2001;
+  const { product: p } = followerScanner(browser, async (page) => {
+    if (page === 1 && duringRequest) await duringRequest();
+    const flags = { ok: 1, has_filtered_fans: false, use_sink_stragety: false };
+    if (fan === null) return { ...flags, users: [], previous_cursor: 0, next_cursor: 0, total_number: 0 };
+    return page === 1
+      ? { ...flags, users: [{ id: fan, idstr: String(fan) }], previous_cursor: 0, next_cursor: 1 }
+      : { ...flags, users: [], previous_cursor: 1, next_cursor: 0 };
+  });
+  assert((await p.performFollowerUpdate()).ok, "baseline");
+  fan = 2002;
+  const second = await p.performFollowerUpdate();
+  assert(second.ok && second.newEvents.length === 2, "events to clear");
+  duringRequest = () => p.clearFollowerEvents(OWNER, second.newEvents.map((event) => event.id));
+  fan = 2003;
+  const third = await p.performFollowerUpdate();
+  assert(third.ok && p.loadFollowerState(OWNER).state.events.length === 2,
+    "clearing old events does not cancel the scan or resurrect the cleared entries");
+  const key = followerKey(OWNER);
+  duringRequest = () => {
+    const changed = JSON.parse(browser.storage.get(key));
+    changed.latestSnapshot.records[0].screenName = "concurrent";
+    browser.storage.set(key, JSON.stringify(changed));
+  };
+  const conflict = await p.performFollowerUpdate();
+  assert(conflict.failureKind === "CONCURRENT_MODIFICATION" && browser.storage.get(key).includes("concurrent"),
+    "replacing snapshot content still cancels the stale scan");
+  duringRequest = null;
+  await p.recordConfirmedFollowerRemoval(OWNER, "2003", Date.now());
+  fan = null;
+  const last = await p.performFollowerUpdate();
+  assert(last.ok && last.newEvents.length === 0 && !browser.storage.has("weiboToolkit.followerRemovalPending.v1." + OWNER),
+    "removing the last fan consumes confirmation without an invented disappearance event");
+}
+
+async function manualAndAutomaticShareLock() {
+  for (const operation of ["updateNow", "updateFollowersNow", "updateAllNow"]) {
+    const browser = createSharedBrowser();
+    const { document, MutationObserver } = createFakeDocument();
+    let release;
+    const started = new Promise((resolve) => {
+      release = { signal: resolve };
+    });
+    const a = openScanTab(browser, [operation], { ownerUid: OWNER, context: {
+      document, MutationObserver, AbortController,
+      fetch: () => new Promise((resolve, reject) => { release.finish = reject; release.signal(); }),
+    } });
+    browser.storage.set("weiboToolkit.followerSnapshot.autoInterval.v1." + OWNER, 24);
+    const b = openTab(browser, ["checkAutomaticFollowerUpdate"], { ownerUid: OWNER, context: { AbortController } });
+    const manual = a.product[operation]();
+    await started;
+    const result = await b.product.checkAutomaticFollowerUpdate();
+    release.finish(new Error("simulated request failure"));
+    await manual;
+    assert(result.reason === "LOCK_NOT_ACQUIRED" && browser.fetchCalls === 0 &&
+      !browser.storage.has("weiboToolkit.followerSnapshot.autoAttempt.v1." + OWNER),
+      operation + " prevents a second tab from starting or recording an automatic scan");
+  }
+}
+
+async function automaticProgressIsOwnerScoped() {
+  for (const domain of ["friendRadar", "followerSnapshot"]) {
+    const browser = createSharedBrowser();
+    const { document, MutationObserver } = createFakeDocument();
+    const radar = domain === "friendRadar";
+    const p = radar ? "checkAutomaticUpdate" : "checkAutomaticFollowerUpdate";
+    browser.storage.set("weiboToolkit." + domain + ".autoInterval.v1." + OWNER, 24);
+    if (radar) browser.storage.set(radarKey(OWNER), JSON.stringify({
+      schemaVersion: 1, ownerUid: OWNER, events: [],
+      latestSnapshot: {
+        capturedAt: "2020-01-01T00:00:00.000Z", reportedTotal: 1, visibleCount: 1, unresolvedRelationCount: 0,
+        records: [{ uid: SUBJECT, screenName: "旧记录", following: true, followsMe: false, remark: "" }],
+      },
+    }));
+    let finish;
+    const tab = openScanTab(browser, ["installToolkitLauncher", "showToolkitHome", p], {
+      ownerUid: OWNER, context: {
+        document, MutationObserver, AbortController, setTimeout: () => 1, clearTimeout() {},
+        fetch: () => new Promise((_, reject) => { finish = reject; }),
+      },
+    });
+    tab.product.installToolkitLauncher();
+    const update = tab.product[p]();
+    await new Promise(setImmediate);
+    tab.product.showToolkitHome();
+    assert(finish && document.body.textContent.includes("后台自动更新正在进行"), "the initiating account sees its own progress");
+    tab.ownerUid = "1002";
+    tab.product.showToolkitHome();
+    const during = document.body.textContent;
+    const blocked = findButton(document.body, "一键全部更新").disabled;
+    finish(new Error("simulated failure"));
+    await update;
+    assert(blocked && !/自动更新中|正在自动更新|自动更新正在进行/.test(during) &&
+      !document.body.textContent.includes("自动更新失败") && !findButton(document.body, "一键全部更新").disabled,
+      domain + ": the next account cannot inherit progress or outcomes on Home or the launcher");
+  }
+}
+
 async function manualScanCompletionRefreshesHome() {
   for (const module of ["radar", "followers"]) {
     for (const outcome of ["success", "failure", "cancel", "other-view"]) {
@@ -85,7 +481,7 @@ async function manualScanCompletionRefreshesHome() {
       let answer;
       let rejectRequest;
       let requests = 0;
-      const tab = openTab(browser, [
+      const tab = openScanTab(browser, [
         "updateNow", "updateFollowersNow", "closePanel", "showToolkitHome", "showFriendNotesManager",
         "takeUnseenRadarResult", "takeUnseenFollowerResult",
       ], { ownerUid: OWNER, context: {
@@ -109,6 +505,9 @@ async function manualScanCompletionRefreshesHome() {
         },
       } });
       const run = module === "radar" ? tab.product.updateNow() : tab.product.updateFollowersNow();
+      // Let the manual scan acquire the account lock before resolving its request.
+      await new Promise((resolve) => setImmediate(resolve));
+      assert(requests === 1, "the first page is in flight");
       let cancellation;
       if (outcome === "cancel") cancellation = findButton(document.body, "取消").click();
       tab.product.closePanel();
@@ -165,7 +564,7 @@ async function totalNumberDriftAndCeiling() {
   {
     const browser = createSharedBrowser();
     let page = 0;
-    const tab = openTab(browser, ["performUpdate", "MAX_REQUESTS", "FOLLOWER_MAX_DATA_PAGES"], {
+    const tab = openScanTab(browser, ["performUpdate", "MAX_REQUESTS", "FOLLOWER_MAX_DATA_PAGES"], {
       ownerUid: OWNER,
       context: {
         AbortController,
@@ -197,7 +596,7 @@ async function totalNumberDriftAndCeiling() {
   {
     const browser = createSharedBrowser();
     let page = 0;
-    const tab = openTab(browser, ["performUpdate"], {
+    const tab = openScanTab(browser, ["performUpdate"], {
       ownerUid: OWNER,
       context: {
         AbortController,
@@ -224,7 +623,7 @@ async function totalNumberDriftAndCeiling() {
   // Collecting more distinct records than ANY reported total still fails closed.
   {
     const browser = createSharedBrowser();
-    const tab = openTab(browser, ["performUpdate"], {
+    const tab = openScanTab(browser, ["performUpdate"], {
       ownerUid: OWNER,
       context: {
         AbortController,
@@ -267,7 +666,7 @@ async function manualAllUpdateTests() {
     let flags = { has_filtered_fans: false, use_sink_stragety: false };
     let failFollowers = false;
     let requests = 0;
-    const tab = openTab(browser, ["updateNow", "updateFollowersNow", "updateAllNow", "closePanel", "showToolkitHome"], {
+    const tab = openScanTab(browser, ["updateNow", "updateFollowersNow", "updateAllNow", "closePanel", "showToolkitHome"], {
       ownerUid: OWNER,
       context: {
         document, MutationObserver, AbortController,
@@ -382,7 +781,7 @@ async function manualAllUpdateTests() {
     const stage2Started = new Promise((resolve) => {
       stage2StartedResolve = resolve;
     });
-    const tab = openTab(browser, [
+    const tab = openScanTab(browser, [
       "showToolkitHome",
       "closePanel",
       "updateAllNow",
@@ -512,7 +911,7 @@ async function manualAllUpdateTests() {
     const stage2Started = new Promise((resolve) => {
       stage2StartedResolve = resolve;
     });
-    const tab = openTab(browser, ["updateAllNow", "closePanel", "showToolkitHome"], {
+    const tab = openScanTab(browser, ["updateAllNow", "closePanel", "showToolkitHome"], {
       ownerUid: OWNER,
       context: {
         document,
@@ -575,7 +974,7 @@ async function manualAllUpdateTests() {
     const browser = createSharedBrowser();
     const { document, MutationObserver } = createFakeDocument();
     let followerCalls = 0;
-    const tab = openTab(browser, ["updateAllNow"], {
+    const tab = openScanTab(browser, ["updateAllNow"], {
       ownerUid: OWNER,
       context: {
         document,
@@ -608,7 +1007,7 @@ async function manualAllUpdateTests() {
     const stage2Started = new Promise((resolve) => {
       stage2StartedResolve = resolve;
     });
-    const tab = openTab(browser, [
+    const tab = openScanTab(browser, [
       "showToolkitHome",
       "closePanel",
       "updateAllNow",
@@ -669,6 +1068,18 @@ async function manualAllUpdateTests() {
 }
 
 (async () => {
+  pageLockFallback();
+  snapshotWriteReadback();
+  await staleTabSession();
+  await unreadableSession();
+  await cancelSessionCheck();
+  await sessionBetweenStages();
+  await sessionReadTimeout();
+  await automaticSessionCheck();
+  await zeroFollowerEvidence();
+  await followerEventEditDuringScan();
+  await manualAndAutomaticShareLock();
+  await automaticProgressIsOwnerScoped();
   await manualScanCompletionRefreshesHome();
   await manualAllUpdateTests();
   await totalNumberDriftAndCeiling();

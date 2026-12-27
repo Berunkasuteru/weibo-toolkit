@@ -35,18 +35,21 @@ function createSharedBrowser() {
   browser.lockManager = {
     async request(name, options, callback) {
       assert(options && options.mode === "exclusive", "state locks must be exclusive");
+      if (options.ifAvailable && lockQueues.has(name)) return callback(null);
       const previous = lockQueues.get(name) || Promise.resolve();
       let release;
       const held = new Promise((resolve) => {
         release = resolve;
       });
-      lockQueues.set(name, previous.then(() => held));
+      const tail = previous.then(() => held);
+      lockQueues.set(name, tail);
       await previous;
       try {
         if (browser.beforeGrant) await browser.beforeGrant(name);
         browser.lockNames.push(name);
         return await callback({ name });
       } finally {
+        if (lockQueues.get(name) === tail) lockQueues.delete(name);
         release();
       }
     },
@@ -346,13 +349,16 @@ function createFakeDocument() {
     constructor(callback) {
       this.callback = callback;
       this.connected = false;
+      this.targets = new Map();
       observers.push(this);
     }
     observe(target, options) {
+      this.targets.set(target, options);
       this.connected = true;
       this.options = options;
     }
     disconnect() {
+      this.targets.clear();
       this.connected = false;
     }
   }
@@ -487,7 +493,20 @@ function createFeedCard(document, options) {
   return { card, header, avatar, name, nameText, permalink, content, text, repost };
 }
 
+// Model the desktop home response separately from a tab's $CONFIG.
+// Another tab can change the server session without changing the page.
+function sessionHomeResponse(uid) {
+  const config = JSON.stringify({ uid, user: { id: Number(uid), idstr: uid } });
+  return {
+    ok: true, status: 200, url: "https://weibo.com/",
+    headers: { get: () => "text/html; charset=utf-8" },
+    text: async () => `<html><script>window.$VERSION = {};
+      try{window.$CONFIG = ${config};}catch(e){window.$CONFIG = {};}</script></html>`,
+  };
+}
+
 module.exports = {
+  sessionHomeResponse,
   mountFeedSkeleton,
   createFeedCard,
   assert,

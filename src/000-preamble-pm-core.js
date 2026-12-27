@@ -97,9 +97,22 @@
 
   function normalizePrivateMessageText(value) {
     if (typeof value !== "string" || value.length === 0) return "";
-    const template = document.createElement("template");
-    template.innerHTML = value.replace(/<br\s*\/?>/gi, "\n");
-    return (template.content.textContent || "").replace(/\r\n?/g, "\n");
+    // A message can contain literal comparisons, URLs and code. Interpret
+    // only explicit line breaks and converted emoji with an alt label.
+    let text = value.replace(/<br\s*\/?>|<img\s(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, (tag) => {
+      if (/^<br/i.test(tag)) return "\n";
+      const attributes = tag.matchAll(/([^\s=<>/'"]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g);
+      for (const [, name, double, single, bare] of attributes) {
+        if (name.toLowerCase() === "alt") return (double ?? single ?? bare) || tag;
+      }
+      return tag;
+    });
+    if (text.includes("&")) {
+      const template = document.createElement("template");
+      template.innerHTML = text.replace(/</g, "&lt;");
+      text = template.content.textContent;
+    }
+    return text.replace(/\r\n?/g, "\n");
   }
 
   function escapePrivateMessageLineField(value) {
@@ -113,7 +126,9 @@
         escaped += `\\x${code.toString(16).toUpperCase().padStart(2, "0")}`;
       } else escaped += character;
     }
-    return escaped;
+    // Keep literal markup in the AI_3 text field without creating tags or
+    // image embeds when the .md file is opened in a Markdown preview.
+    return escaped.replace(/<(?=[^<>]*>)/g, "\\x3C").replace(/!(?=\[)/g, "\\x21");
   }
 
   function safePrivateMessageTypeCode(value) {
@@ -378,7 +393,9 @@
         )
       );
     }
-    return `${blocks.join("\n").trimEnd()}\n`;
+    // The trailing tab is the body field of a media-only message.
+    if (records.length === 0) blocks.pop();
+    return `${blocks.join("\n")}\n`;
   }
 
   function privateMessageConversationChanged(expectedParticipantUid) {

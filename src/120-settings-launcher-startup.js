@@ -413,7 +413,9 @@
       "wfr-button"
     );
     usagePanelButton.type = "button";
-    usagePanelButton.addEventListener("click", () => showUsageStatistics());
+    usagePanelButton.addEventListener("click", () =>
+      showUsageStatistics(null, () => showPageSettings("enhancement", onBack))
+    );
     usageActions.append(usagePanelButton);
     enhancementPanel.append(usageActions);
 
@@ -549,13 +551,21 @@
       !followerRemovalInFlight &&
       !panelHoldsUnsavedNote()
     ) {
-      const openBody =
-        typeof panelRoot.querySelector === "function"
-          ? panelRoot.querySelector(".wfr-body")
-          : null;
-      showToolkitHome({
-        scrollTop: openBody ? Number(openBody.scrollTop) || 0 : 0,
-      });
+      const body = panelRoot.querySelector(".wfr-body");
+      const uidResult = determineCurrentUid();
+      if (!body || !uidResult.ok) return showToolkitHome();
+      const active = document.activeElement;
+      const restoreFocus = body.contains(active);
+      const scrollTop = body.scrollTop;
+      clearNode(body);
+      renderToolkitHome(body, uidResult);
+      if (restoreFocus) {
+        const replacement = collectFocusableControls(body).find(
+          (node) => node.tagName === active.tagName && node.textContent === active.textContent
+        );
+        (replacement || panelRoot.querySelector(".wfr-panel")).focus({ preventScroll: true });
+      }
+      body.scrollTop = scrollTop;
     }
   }
 
@@ -588,29 +598,24 @@
     return section;
   }
 
-  function showToolkitHome(viewState) {
-    // Only a refresh of an already open home passes state; the launcher, the
-    // script menu and every back action open it from the top.
-    const initialScrollTop =
-      isPlainObject(viewState) &&
-      typeof viewState.scrollTop === "number" &&
-      Number.isFinite(viewState.scrollTop) &&
-      viewState.scrollTop > 0
-        ? viewState.scrollTop
-        : 0;
+  function showToolkitHome() {
     const uidResult = determineCurrentUid();
+    if (launcherStatusOwnerUid !== null && launcherStatusOwnerUid !== uidResult.uid) {
+      setLauncherStatus(LAUNCHER_LABEL);
+    }
     if (!uidResult.ok) {
       showFailure("Weibo Toolkit", uidResult, false);
       return;
     }
-    // A module whose local data cannot be read fails on its own card. Home
-    // itself stays usable: it is where "恢复备份" lives.
-    const loaded = loadState(uidResult.uid);
-
     const body = showPanel("Weibo Toolkit", false, true);
-    if (panelRoot !== null && panelRoot.contains(body)) {
-      toolkitHomePanelRoot = panelRoot;
-    }
+    if (panelRoot === null || !panelRoot.contains(body)) return;
+    toolkitHomePanelRoot = panelRoot;
+    renderToolkitHome(body, uidResult);
+  }
+
+  function renderToolkitHome(body, uidResult) {
+    // Keep the restore controls available even if a snapshot cannot be read.
+    const loaded = loadState(uidResult.uid);
     body.classList.add("wfr-home");
     const grid = createElement("div", null, "wfr-home-grid");
     body.append(grid);
@@ -621,10 +626,8 @@
       manualFollowerRun !== null && manualFollowerRun.ownerUid === uidResult.uid;
     const allRunning =
       manualAllRun !== null && manualAllRun.ownerUid === uidResult.uid;
-    const manualAllActive = manualAllRun !== null;
-    const autoRadarRunning = updateRunning && !radarRunning && !manualAllActive;
-    const autoFollowerRunning =
-      followerUpdateRunning && !followerRunning && !manualAllActive;
+    const autoRadarRunning = updateRunning && automaticUpdateOwnerUid === uidResult.uid;
+    const autoFollowerRunning = followerUpdateRunning && automaticUpdateOwnerUid === uidResult.uid;
     const anyTaskBusy = anyRelationshipTaskBusy();
 
     const allSection = createElement(
@@ -873,7 +876,7 @@
       void updateFollowersNow();
     });
     followerEventsButton.addEventListener("click", () => viewFollowerEvents());
-    followerHygieneButton.addEventListener("click", showFollowerHygiene);
+    followerHygieneButton.addEventListener("click", () => showFollowerHygiene());
     followerActions.append(
       followerUpdateButton,
       followerEventsButton,
@@ -942,7 +945,6 @@
       footer.append(changelogButton);
     }
     body.append(footer);
-    if (initialScrollTop > 0) body.scrollTop = initialScrollTop;
   }
 
   // Toolkit-only appearance preference: it changes nothing but Toolkit styling.
@@ -987,7 +989,9 @@
     launcherBadge.hidden = true;
     button.append(launcherLabel, launcherBadge);
     button.addEventListener("click", showToolkitHome);
-    document.body.append(button);
+    const stack = createElement("div", null, "wfr-launcher-stack");
+    stack.append(button);
+    document.body.append(stack);
     launcherButton = button;
     refreshUnreadBadge();
   }
@@ -995,10 +999,10 @@
   // Every Toolkit colour is a custom property carried by the Toolkit roots, so a
   // theme is selected purely by which token block wins on `.wfr-root`.
   const LIGHT_THEME_TOKENS =
-    "color-scheme: light; --wfr-overlay-bg: rgba(24,27,30,.44); --wfr-panel-bg: #faf9f6; --wfr-panel-text: #1f2328; --wfr-panel-shadow: 0 12px 36px rgba(15,20,26,.14); --wfr-border: #e1dfd8; --wfr-control-border: #cfcdc5; --wfr-button-bg: #fffefd; --wfr-button-text: #262a30; --wfr-button-hover: #f0eee8; --wfr-primary-bg: #23272e; --wfr-primary-text: #faf9f6; --wfr-primary-hover: #363c46; --wfr-accent: #3d6b5e; --wfr-danger-bg: #a53f37; --wfr-danger-text: #fff; --wfr-danger-border: #96382f; --wfr-danger-hover-bg: #89332c; --wfr-success: #2b6349; --wfr-error: #a13832; --wfr-muted: #656963; --wfr-field-bg: #fffefd; --wfr-field-text: #1f2328; --wfr-card-bg: #f3f1ec; --wfr-launcher-bg: #faf9f6; --wfr-launcher-text: #262a30; --wfr-launcher-border: #cfcdc5; --wfr-launcher-hover-bg: #f0eee8; --wfr-launcher-hover-border: #8c948e; --wfr-badge-bg: #a53f37; --wfr-badge-text: #fff;";
+    "color-scheme: light; --wfr-overlay-bg: rgba(24,27,30,.44); --wfr-panel-bg: #faf9f6; --wfr-panel-text: #1f2328; --wfr-panel-shadow: 0 12px 36px rgba(15,20,26,.14); --wfr-border: #e1dfd8; --wfr-control-border: #83857e; --wfr-button-bg: #fffefd; --wfr-button-text: #262a30; --wfr-button-hover: #f0eee8; --wfr-primary-bg: #23272e; --wfr-primary-text: #faf9f6; --wfr-primary-hover: #363c46; --wfr-accent: #3d6b5e; --wfr-danger-bg: #a53f37; --wfr-danger-text: #fff; --wfr-danger-border: #96382f; --wfr-danger-hover-bg: #89332c; --wfr-success: #2b6349; --wfr-error: #a13832; --wfr-muted: #656963; --wfr-field-bg: #fffefd; --wfr-field-text: #1f2328; --wfr-card-bg: #f3f1ec; --wfr-launcher-bg: #faf9f6; --wfr-launcher-text: #262a30; --wfr-launcher-border: #cfcdc5; --wfr-launcher-hover-bg: #f0eee8; --wfr-launcher-hover-border: #8c948e; --wfr-badge-bg: #a53f37; --wfr-badge-text: #fff;";
 
   const DARK_THEME_TOKENS =
-    "color-scheme: dark; --wfr-overlay-bg: rgba(8,10,12,.68); --wfr-panel-bg: #191b1f; --wfr-panel-text: #ece9e1; --wfr-panel-shadow: 0 12px 36px rgba(0,0,0,.42); --wfr-border: #2f333a; --wfr-control-border: #414750; --wfr-button-bg: #23262b; --wfr-button-text: #ece9e1; --wfr-button-hover: #2d3138; --wfr-primary-bg: #ece9e1; --wfr-primary-text: #191b1f; --wfr-primary-hover: #ffffff; --wfr-accent: #8ec5b2; --wfr-danger-bg: #923b35; --wfr-danger-text: #fff; --wfr-danger-border: #b85449; --wfr-danger-hover-bg: #aa453c; --wfr-success: #8cc9a8; --wfr-error: #f1a69d; --wfr-muted: #9ea3ae; --wfr-field-bg: #141619; --wfr-field-text: #ece9e1; --wfr-card-bg: #202328; --wfr-launcher-bg: #191b1f; --wfr-launcher-text: #ece9e1; --wfr-launcher-border: #414750; --wfr-launcher-hover-bg: #262a30; --wfr-launcher-hover-border: #78808c; --wfr-badge-bg: #d97b70; --wfr-badge-text: #211715;";
+    "color-scheme: dark; --wfr-overlay-bg: rgba(8,10,12,.68); --wfr-panel-bg: #191b1f; --wfr-panel-text: #ece9e1; --wfr-panel-shadow: 0 12px 36px rgba(0,0,0,.42); --wfr-border: #2f333a; --wfr-control-border: #777e89; --wfr-button-bg: #23262b; --wfr-button-text: #ece9e1; --wfr-button-hover: #2d3138; --wfr-primary-bg: #ece9e1; --wfr-primary-text: #191b1f; --wfr-primary-hover: #ffffff; --wfr-accent: #8ec5b2; --wfr-danger-bg: #923b35; --wfr-danger-text: #fff; --wfr-danger-border: #b85449; --wfr-danger-hover-bg: #aa453c; --wfr-success: #8cc9a8; --wfr-error: #f1a69d; --wfr-muted: #9ea3ae; --wfr-field-bg: #141619; --wfr-field-text: #ece9e1; --wfr-card-bg: #202328; --wfr-launcher-bg: #191b1f; --wfr-launcher-text: #ece9e1; --wfr-launcher-border: #414750; --wfr-launcher-hover-bg: #262a30; --wfr-launcher-hover-border: #78808c; --wfr-badge-bg: #d97b70; --wfr-badge-text: #211715;";
 
   function installStyles() {
     const style = createElement("style");
@@ -1013,10 +1017,10 @@
       .wfr-panel:focus { outline: none; }
       .wfr-panel-fixed { align-self: start; min-height: min(640px, calc(100vh - 64px)); }
       .wfr-header { flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 16px; padding: 16px 24px; border-bottom: 1px solid var(--wfr-border); background: var(--wfr-panel-bg); }
-      .wfr-header-with-back { grid-template-columns: 5em minmax(0, 1fr) 5em; }
+      .wfr-header-with-back { grid-template-columns: minmax(max-content, 6em) minmax(0, 1fr) minmax(max-content, 6em); }
       .wfr-header h2 { min-width: 0; max-height: 25vh; overflow: auto; margin: 0; font-size: 16px; font-weight: 600; line-height: 1.45; letter-spacing: -.02em; overflow-wrap: anywhere; }
       .wfr-header-with-back h2 { text-align: center; }
-      .wfr-header > .wfr-button:first-child { justify-self: start; }
+      .wfr-header > .wfr-button:first-child { justify-self: start; white-space: nowrap; }
       .wfr-header > .wfr-button:last-child { justify-self: end; }
       .wfr-body { flex: 1 1 auto; min-height: 0; padding: 24px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--wfr-control-border) transparent; }
       .wfr-row { margin: 8px 0; overflow-wrap: anywhere; }
@@ -1046,8 +1050,8 @@
       .wfr-button:not([hidden]) { display: inline-flex; align-items: center; justify-content: center; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
       .wfr-button:hover:enabled { background: var(--wfr-button-hover); border-color: var(--wfr-muted); }
       .wfr-root :is(button, input, select, textarea, a, summary):focus-visible { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
-      .wfr-root :is(.wfr-search, .wfr-select, .wfr-hygiene-input, .wfr-note-textarea, .wfr-note-tag-input):focus-visible { outline: none; border-color: var(--wfr-accent); box-shadow: 0 0 0 1px var(--wfr-accent); }
-      .wfr-root .wfr-empty:focus-visible { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
+      .wfr-hygiene-input[aria-invalid="true"] { border-color: var(--wfr-error); }
+      .wfr-root .wfr-confirm-list:focus-visible, .wfr-root .wfr-empty:focus-visible { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
       .wfr-button:disabled { opacity: .55; cursor: default; }
       .wfr-primary { margin: 10px 0 14px; background: var(--wfr-primary-bg); border-color: var(--wfr-primary-bg); color: var(--wfr-primary-text); }
       .wfr-primary:hover:enabled { background: var(--wfr-primary-hover); border-color: var(--wfr-primary-hover); }
@@ -1142,7 +1146,7 @@
       .wfr-selection-bar .wfr-muted { margin: 0; overflow-wrap: anywhere; }
       .wfr-selection-bar .wfr-muted:empty { display: none; }
       .wfr-selection-row .wfr-button:first-child + .wfr-selection-count { margin-right: auto; }
-      .wfr-confirm-list { max-height: 190px; overflow-y: auto; margin: 6px 0 10px; padding: 6px 8px 6px 26px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); }
+      .wfr-confirm-list { overflow-wrap: anywhere; max-height: 190px; overflow-y: auto; margin: 6px 0 10px; padding: 6px 8px 6px 26px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); }
       .wfr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
       .wfr-actions[hidden] { display: none; }
       .wfr-scan-details { margin: 12px 0; }
@@ -1194,7 +1198,7 @@
       .wfr-project-link svg { display: block; width: 20px; height: 20px; fill: currentColor; }
       .wfr-browse-panel h3 { margin: 10px 0 4px; }
       .wfr-browse-panel h3:first-child { margin-top: 2px; }
-      .wfr-profile-extras { box-sizing: border-box; position: relative; margin: 0 0 7px; padding: 2px 16px 7px; background: transparent; color: var(--wfr-muted); font: 13px/1.35 var(--wfr-sans); font-weight: 400; }
+      .wfr-profile-extras { box-sizing: border-box; position: relative; margin: 0 0 7px; padding: 7px 16px; border-radius: var(--wfr-radius-m); background: var(--wfr-panel-bg); color: var(--wfr-muted); font: 13px/1.35 var(--wfr-sans); font-weight: 400; }
       .wfr-profile-row { margin: 2px 0; overflow-wrap: anywhere; font-weight: 400; }
       .wfr-profile-label { color: var(--wfr-muted); }
       .wfr-profile-name-row { position: relative; width: max-content; max-width: 100%; margin: 3px 0; }
@@ -1203,7 +1207,7 @@
       .wfr-profile-name-popover { position: absolute; top: calc(100% + 5px); left: 0; z-index: 20; box-sizing: border-box; min-width: min(220px, calc(100vw - 48px)); max-width: min(320px, calc(100vw - 48px)); padding: 12px 14px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); background: var(--wfr-panel-bg); color: var(--wfr-panel-text); box-shadow: var(--wfr-panel-shadow); }
       .wfr-profile-name-popover-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
       .wfr-profile-name-close { appearance: none; display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; border: 0; border-radius: var(--wfr-radius-s); padding: 0 4px; background: transparent; color: var(--wfr-muted); font: inherit; cursor: pointer; }
-      .wfr-profile-name-list { max-height: 180px; margin: 7px 0 0; padding-left: 20px; overflow-y: auto; }
+      .wfr-profile-name-list { overflow-wrap: anywhere; max-height: 180px; margin: 7px 0 0; padding-left: 20px; overflow-y: auto; }
       .wfr-note-editor { min-width: 0; }
       .wfr-note-text { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
       .wfr-note-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1212,7 +1216,6 @@
       .wfr-note-tags[hidden] { display: none; }
       .wfr-note-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; box-sizing: border-box; padding: 2px 8px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-s); background: var(--wfr-panel-bg); color: var(--wfr-panel-text); font-size: 12px; overflow-wrap: anywhere; }
       .wfr-note-tag-remove { appearance: none; display: inline-flex; align-items: center; justify-content: center; min-width: 22px; min-height: 22px; margin: -2px -4px -2px 0; border: 0; border-radius: var(--wfr-radius-s); padding: 0 4px; background: transparent; color: var(--wfr-muted); font: inherit; cursor: pointer; }
-      .wfr-note-tag-remove:focus-visible, .wfr-note-textarea:focus-visible, .wfr-note-tag-input:focus-visible { outline: 2px solid var(--wfr-accent); outline-offset: 2px; }
       .wfr-note-field-label { display: block; margin: 7px 0 3px; font-weight: 600; }
       .wfr-note-textarea { display: block; width: 100%; min-height: 96px; box-sizing: border-box; resize: vertical; padding: 9px 12px; border: 1px solid var(--wfr-control-border); border-radius: var(--wfr-radius-m); background: var(--wfr-field-bg); color: var(--wfr-field-text); font: inherit; transition: border-color 120ms ease; }
       .wfr-note-tag-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -1251,7 +1254,8 @@
       .wfr-feed-note-card p { margin: 3px 0; }
       .wfr-feed-note-card .wfr-button { padding: 3px 9px; font: inherit; font-size: 13px; }
       .wfr-feed-note-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--wfr-border); }
-      .wfr-feed-note-card-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+      .wfr-feed-note-card-head > button { flex-shrink: 0; white-space: nowrap; }
+      .wfr-feed-note-card-title { overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
       .wfr-feed-note-card-title .wfr-muted { font-size: 13px; }
       .wfr-feed-note-card-notice:empty { display: none; }
       .wfr-feed-note-card-head, .wfr-feed-note-card-notice { flex: 0 0 auto; }
@@ -1266,11 +1270,14 @@
       .wfr-usage-history { margin-top: 10px; padding: 9px 12px; border: 1px solid var(--wfr-border); border-radius: var(--wfr-radius-m); background: var(--wfr-card-bg); }
       .wfr-release-history-content h3 { margin: 8px 0 3px; font-size: 14px; }
       .wfr-release-history-content .wfr-changelog-list { margin: 3px 0 5px; }
-      .wfr-usage-corner { position: fixed; right: 18px; bottom: 62px; z-index: 2147482999; padding: 5px 10px; border: 1px solid var(--wfr-launcher-border); border-radius: var(--wfr-radius-m); background: var(--wfr-launcher-bg); color: var(--wfr-launcher-text); font: 12px/1.35 var(--wfr-mono); cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease; }
+      .wfr-launcher-stack { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 6px; max-width: calc(100% - 36px); pointer-events: none; }
+      .wfr-launcher-stack > button { box-sizing: border-box; max-width: 100%; overflow-wrap: anywhere; white-space: normal; pointer-events: auto; }
+      .wfr-launcher-label { min-width: 0; }
+      .wfr-usage-corner { padding: 5px 10px; border: 1px solid var(--wfr-launcher-border); border-radius: var(--wfr-radius-m); background: var(--wfr-launcher-bg); color: var(--wfr-launcher-text); font: 12px/1.35 var(--wfr-mono); cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease; }
       .wfr-usage-corner:hover, .wfr-usage-corner:focus-visible { border-color: var(--wfr-launcher-hover-border); background: var(--wfr-launcher-hover-bg); }
-      .wfr-toolkit-launcher { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; display: inline-flex; align-items: center; gap: 8px; padding: 9px 13px; border: 1px solid var(--wfr-launcher-border); border-radius: var(--wfr-radius-m); background: var(--wfr-launcher-bg); color: var(--wfr-launcher-text); font: 500 13px/1.35 var(--wfr-mono); transition: background-color 120ms ease, border-color 120ms ease; }
+      .wfr-toolkit-launcher { display: inline-flex; align-items: center; gap: 8px; padding: 9px 13px; border: 1px solid var(--wfr-launcher-border); border-radius: var(--wfr-radius-m); background: var(--wfr-launcher-bg); color: var(--wfr-launcher-text); font: 500 13px/1.35 var(--wfr-mono); transition: background-color 120ms ease, border-color 120ms ease; }
       .wfr-toolkit-launcher:hover:enabled, .wfr-toolkit-launcher:focus-visible { border-color: var(--wfr-launcher-hover-border); background: var(--wfr-launcher-hover-bg); }
-      .wfr-launcher-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 19px; height: 19px; padding: 0 6px; box-sizing: border-box; border-radius: 999px; background: var(--wfr-badge-bg); color: var(--wfr-badge-text); font-size: 12px; font-weight: 700; line-height: 1; }
+      .wfr-launcher-badge { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; min-width: 19px; height: 19px; padding: 0 6px; box-sizing: border-box; border-radius: 999px; background: var(--wfr-badge-bg); color: var(--wfr-badge-text); font-size: 12px; font-weight: 700; line-height: 1; }
       .wfr-launcher-badge[hidden] { display: none; }
       @media (max-width: 680px) {
         .wfr-overlay { padding: 16px; }
@@ -1295,7 +1302,8 @@
         .wfr-body > .wfr-kv-group { grid-template-columns: repeat(auto-fill, minmax(min(140px, 100%), 1fr)); }
       }
       @media (prefers-reduced-motion: reduce) {
-        .wfr-button, .wfr-toolkit-launcher, .wfr-usage-corner, .wfr-event, .wfr-home-module { transition: none; }
+        .wfr-button, .wfr-toolkit-launcher, .wfr-usage-corner, .wfr-event, .wfr-home-module,
+        .wfr-search, .wfr-select, .wfr-hygiene-input, .wfr-note-textarea, .wfr-note-tag-input { transition: none; }
         .wfr-progress::before, .wfr-progress::after { animation: none; }
       }
     `;

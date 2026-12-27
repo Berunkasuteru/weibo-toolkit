@@ -19,9 +19,10 @@
   let friendNoteEditorSequence = 0;
   let friendNoteDetailView = null;
   let profileFriendNotesContext = null;
+  // An SPA navigation can remove the host without closing the page. Retain
+  // only dirty editors, with their original conflict tokens, in this tab.
+  const suspendedProfileDrafts = new Map();
   let profileFriendNotesObserver = null;
-  let profileFriendNotesObservedMain = null;
-  let profileFriendNotesObservedHost = null;
   let profileFriendNotesDiscoveryTimer = null;
   let profileFriendNotesDiscoveryCount = 0;
   let profileFriendNotesEnsureScheduled = false;
@@ -196,10 +197,7 @@
   // still stored; it never retries and never upgrades a failure to success.
   function writeFriendNotesRaw(ownerUid, nextRaw, previousRaw) {
     const key = friendNotesStorageKey(ownerUid);
-    const storedRaw = () => {
-      const value = GM_getValue(key, null);
-      return typeof value === "string" ? value : null;
-    };
+    const storedRaw = () => GM_getValue(key, null);
     let failure;
     try {
       if (nextRaw === null) GM_deleteValue(key);
@@ -383,7 +381,7 @@
       })
       .sort(
         (left, right) =>
-          right.record.updatedAt.localeCompare(left.record.updatedAt) ||
+          Date.parse(right.record.updatedAt) - Date.parse(left.record.updatedAt) ||
           left.uid.localeCompare(right.uid)
       );
   }
@@ -1275,8 +1273,10 @@
       const submit = () => {
         if (!input) return;
         const uid = normalizeStableUid(input.value);
-        if (uid === null) {
-          errorNode.textContent = "请输入有效的纯数字 UID（不能以 0 开头）。";
+        if (uid === null || uid === ownerUid) {
+          errorNode.textContent = uid === ownerUid
+            ? friendNoteFailureText(friendNoteInvalid("SUBJECT_IS_OWNER"))
+            : "请输入有效的纯数字 UID（不能以 0 开头）。";
           input.setAttribute("aria-invalid", "true");
           input.focus();
           return;
@@ -1520,7 +1520,7 @@
       exportFilteredNotes("markdown")
     );
 
-    search.addEventListener("input", () => {
+    onCommittedInput(search, () => {
       view.query = String(search.value || "");
       view.shown = FRIEND_NOTES_PAGE_SIZE;
       view.scrollTop = 0;
@@ -1547,10 +1547,15 @@
       showFailure("友人档案", { failureKind: "UID_UNAVAILABLE" });
       return;
     }
+    if (subjectUid === ownerUid) {
+      const body = showPanel("友人档案", ownerBackAction(ownerUid, backToCaller));
+      body.append(createElement("p", friendNoteFailureText(friendNoteInvalid("SUBJECT_IS_OWNER")), "wfr-error"));
+      return;
+    }
     const subject = loadFriendNoteSubjectView(ownerUid, subjectUid);
     const displayName =
       subject.facts.currentName === null ? subjectUid : subject.facts.currentName;
-    const body = showPanel(`${displayName} · 友人档案`, backToCaller);
+    const body = showPanel(`${displayName} · 友人档案`, ownerBackAction(ownerUid, backToCaller));
     if (!subject.notes.ok) {
       appendFriendNotesUnreadable(body, subject.notes);
       return;
@@ -1623,8 +1628,6 @@
   function disconnectProfileFriendNotesObserver() {
     if (profileFriendNotesObserver) profileFriendNotesObserver.disconnect();
     profileFriendNotesObserver = null;
-    profileFriendNotesObservedMain = null;
-    profileFriendNotesObservedHost = null;
   }
 
   function cancelProfileFriendNotesDiscovery() {
@@ -1641,6 +1644,11 @@
     disconnectProfileFriendNotesObserver();
     cancelProfileFriendNotesDiscovery();
     removeProfileFriendNotesNode();
+    const context = profileFriendNotesContext;
+    if (context?.editor?.hasUnsavedChanges()) {
+      context.root = null;
+      suspendedProfileDrafts.set(context.ownerUid + "/" + context.targetUid, context);
+    }
     profileFriendNotesContext = null;
     syncBeforeUnloadGuard();
   }
@@ -1652,26 +1660,6 @@
       profileFriendNotesEnsureScheduled = false;
       ensureProfileFriendNotes();
     }, 0);
-  }
-
-  function observeProfileFriendNotesHost(point) {
-    if (
-      profileFriendNotesObserver &&
-      profileFriendNotesObservedMain === point.main &&
-      profileFriendNotesObservedHost === point.host
-    ) {
-      return;
-    }
-    disconnectProfileFriendNotesObserver();
-    profileFriendNotesObserver = new MutationObserver(
-      scheduleProfileFriendNotesEnsure
-    );
-    profileFriendNotesObserver.observe(point.main, { childList: true });
-    if (point.host !== point.main) {
-      profileFriendNotesObserver.observe(point.host, { childList: true });
-    }
-    profileFriendNotesObservedMain = point.main;
-    profileFriendNotesObservedHost = point.host;
   }
 
   function scheduleProfileFriendNotesDiscovery() {
@@ -1719,6 +1707,9 @@
       context.targetUid
     );
     if (!subject.notes.ok) {
+      if (context.editor) {
+        root.append(createElement("p", "草稿仍保留在本页，档案恢复可读后可继续编辑。", "wfr-muted"));
+      }
       root.append(
         createElement(
           "p",
@@ -1728,7 +1719,7 @@
       );
       return root;
     }
-    context.editor = buildFriendNoteEditor({
+    context.editor ||= buildFriendNoteEditor({
       ownerUid: context.ownerUid,
       subjectUid: context.targetUid,
       record: hasOwn(subject.notes.state.notes, context.targetUid)
@@ -1739,6 +1730,7 @@
       // save is refused once this tab is no longer showing that target.
       guard: () =>
         profileFriendNotesContext === context &&
+        context.root?.contains(context.editor.root) &&
         resolveProfileRouteTargetUid() === context.targetUid
           ? null
           : "当前页面已不是该账号的主页，未保存。",
@@ -1811,13 +1803,11 @@
     const owner = determineCurrentUid();
     if (targetUid === null || (owner.ok && owner.uid === targetUid)) {
       if (
-        targetUid === null &&
         typeof location !== "undefined" &&
         location.origin === WEIBO_MAIN_ORIGIN &&
-        couldBeCustomProfilePathname(location.pathname) &&
-        !findProfileExtrasInsertionPoint()
+        couldBeCustomProfilePathname(location.pathname)
       ) {
-        disconnectProfileFriendNotesObserver();
+        if (profileFriendNotesContext) teardownProfileFriendNotes();
         scheduleProfileFriendNotesDiscovery();
         return false;
       }
@@ -1831,12 +1821,12 @@
       profileFriendNotesContext.targetUid !== targetUid
     ) {
       teardownProfileFriendNotes();
-      profileFriendNotesContext = {
-        ownerUid,
-        targetUid,
-        root: null,
-        editor: null,
-      };
+      const key = ownerUid + "/" + targetUid;
+      const saved = suspendedProfileDrafts.get(key);
+      suspendedProfileDrafts.delete(key);
+      profileFriendNotesContext = saved?.editor.hasUnsavedChanges()
+        ? saved
+        : { ownerUid, targetUid, root: null, editor: null };
     }
     const context = profileFriendNotesContext;
 
@@ -1853,7 +1843,8 @@
     if (context.root.parentNode !== point.host) {
       point.host.insertBefore(context.root, point.before);
     }
-    observeProfileFriendNotesHost(point);
+    profileFriendNotesObserver ||= new MutationObserver(scheduleProfileFriendNotesEnsure);
+    observeProfileHost(profileFriendNotesObserver, point);
     return true;
   }
 

@@ -63,6 +63,31 @@ assert(firstPassWrites === 1, "first promotion pass must perform one add call");
 assert(secondPassWrites === 0, "second promotion pass must call no class mutator");
 assert(thirdPassWrites === 0, "third promotion pass must call no class mutator");
 
+const frames = [];
+const history = Object.freeze({ pushState() {}, replaceState() {} });
+const listeners = [];
+const page = loadProductFunctions([
+  "handleAutoExpandPointerMove", "installPageRouteHook", "isCanonicalWeiboHome", "sidebarCardTitle",
+  "idleWithoutCandidate: () => { autoExpandScrollIsIdle = true; reconcileAutoExpandViewportIntent(); }",
+], {
+  requestAnimationFrame(callback) { frames.push(callback); return frames.length; },
+  unsafeWindow: { history, addEventListener(type) { listeners.push(type); } },
+  location: { origin: "https://weibo.com", pathname: "/", search: "?from=link" },
+});
+page.idleWithoutCandidate();
+page.handleAutoExpandPointerMove({ clientX: 100, clientY: 200 });
+assert(frames.length === 0, "no viewport candidate means pointer motion must not schedule another feed pass");
+const header = {
+  querySelector: () => null, closest: () => card,
+  childNodes: [{ nodeType: 3, textContent: "  真正的 标题 " }],
+};
+const article = { textContent: "内部动态内容", closest: () => card };
+const card = { querySelector: (selector) => selector === ".wbpro-side-tit" ? header : article };
+assert(page.sidebarCardTitle(card) === "真正的 标题", "a direct sidebar title precedes headings in card contents");
+page.installPageRouteHook();
+assert(listeners.includes("popstate"), "frozen history methods do not prevent the remaining route hooks");
+assert(!page.isCanonicalWeiboHome(), "a deep link with a query is not the bare home URL");
+
 const productSource = fs.readFileSync(
   path.resolve(__dirname, "..", "weibo-toolkit.user.js"),
   "utf8"

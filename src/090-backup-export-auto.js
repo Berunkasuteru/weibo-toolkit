@@ -139,7 +139,7 @@
   // A stored nickname beginning with =, +, - or @ would be evaluated as a formula
   // by Excel/WPS, so exported cells starting that way are kept as literal text.
   function neutralizeSpreadsheetFormula(text) {
-    return /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+    return /^\s*[=+\-@\t\r\n]/.test(text) ? `'${text}` : text;
   }
 
   function csvField(value) {
@@ -163,9 +163,11 @@
 
   function markdownCell(value) {
     return String(value)
-      .replace(/\\/g, "\\\\")
-      .replace(/\|/g, "\\|")
-      .replace(/\r?\n/g, " ");
+      .replace(/\r\n?|[\n\u2028\u2029]/g, " ")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/[\\|\[\]\x60*_~]/g, "\\$&");
   }
 
   function buildExportMarkdownTable(columns, rows) {
@@ -322,7 +324,8 @@
     FOLLOWER_SAFETY_CEILING_REACHED: "达到请求安全上限",
     MAX_REQUESTS_REACHED: "达到请求安全上限",
     FOLLOWER_REQUEST_CEILING_REACHED: "达到请求安全上限",
-    ACCOUNT_CHANGED_DURING_SCAN: "扫描期间账号发生变化",
+    ACCOUNT_CHANGED_DURING_SCAN: "登录账号不一致或已变化，请刷新微博",
+    SESSION_UNVERIFIED: "无法核实登录账号，请刷新微博",
     STORAGE_ERROR: "本地数据读取失败",
     PERSISTENCE_ERROR: "本地保存失败",
     CONCURRENT_MODIFICATION: "检测到并发修改",

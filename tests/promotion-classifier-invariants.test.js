@@ -207,6 +207,21 @@ function expectClassification(label, card, expectedPrecise, expectedStrong) {
 
 // Precise mode recognises the dedicated semantic tag carrying exactly 荐读, and
 // recognises it whether or not the body wrapper beside it resolves.
+for (const hiding of [{ hidden: true }, { attrs: { "aria-hidden": "true" } }]) {
+  const card = feedCard({ follow: "关注" });
+  const header = resolvePageFeedPromotionHeader(card);
+  appendChild(header, element("div", { ...hiding, children: [
+    element("i", { attrs: { "aria-label": "负反馈" } }),
+    element("span", { class: "wbpro-tag", text: "荐读" }),
+  ] }));
+  expectClassification("hidden header subtree", card, false, false);
+  const control = feedCard({ negativeFeedback: true });
+  appendChild(resolvePageFeedPromotionHeader(control), element("button", {
+    children: [element("span", { ...hiding, text: "关注" })],
+  }));
+  expectClassification("button text from a hidden child", control, false, false);
+}
+
 expectClassification("exact 荐读 tag", feedCard({ badge: "荐读" }), true, true);
 expectClassification(
   "荐读 tag without a body wrapper",

@@ -331,7 +331,17 @@
 
       if (request.data.users.length === 0) {
         terminalVerificationRequests += 1;
-        if (!previousPageWasNonempty || validation.nextCursor !== 0) {
+        // A first-page empty list needs positive evidence. Missing counts,
+        // filtering and contradictory pagination are not a zero-fan baseline.
+        const confirmedEmpty = page === 1 && finishFollowerTotal(totalNumber) === 0 &&
+          [displayTotalNumber, followersCount].every((total) =>
+            !total.invalid && (!total.observed || total.value === 0)
+          ) &&
+          ["has_filtered_fans", "use_sink_stragety"].every((key) =>
+            !hasOwn(request.data, key) || request.data[key] === false
+          ) &&
+          (validation.nextPage === null || validation.nextPage === 0);
+        if ((!previousPageWasNonempty && !confirmedEmpty) || validation.nextCursor !== 0) {
           return {
             ok: false,
             failureKind: "PAGINATION_FAILURE",
@@ -509,16 +519,17 @@
       snapshot.completion !== FOLLOWER_COMPLETION ||
       snapshot.pageSizeRequested !== FOLLOWER_PAGE_SIZE ||
       !Number.isSafeInteger(snapshot.dataPagesRead) ||
-      snapshot.dataPagesRead < 1 ||
+      snapshot.dataPagesRead < 0 ||
       snapshot.dataPagesRead > FOLLOWER_MAX_DATA_PAGES ||
       snapshot.terminalVerificationRequests !== 1 ||
       !Number.isSafeInteger(snapshot.requestsMade) ||
       snapshot.requestsMade !==
         snapshot.dataPagesRead + snapshot.terminalVerificationRequests ||
       !Number.isSafeInteger(snapshot.rawRecordCount) ||
-      snapshot.rawRecordCount < 1 ||
+      snapshot.rawRecordCount < snapshot.dataPagesRead ||
       !Number.isSafeInteger(snapshot.uniqueRecordCount) ||
-      snapshot.uniqueRecordCount < 1 ||
+      snapshot.uniqueRecordCount < 0 ||
+      (snapshot.uniqueRecordCount === 0) !== (snapshot.dataPagesRead === 0) ||
       !Number.isSafeInteger(snapshot.crossPageDuplicateCount) ||
       snapshot.crossPageDuplicateCount < 0 ||
       snapshot.rawRecordCount - snapshot.uniqueRecordCount !==
@@ -554,6 +565,13 @@
       ) {
         return false;
       }
+    }
+    if (snapshot.dataPagesRead === 0) {
+      return snapshot.rawRecordCount === 0 && snapshot.totalNumber === 0 &&
+        [snapshot.displayTotalNumber, snapshot.followersCount].every((n) => n === null || n === 0) &&
+        snapshot.terminalEvidence.previousCursor === 0 &&
+        (snapshot.terminalEvidence.nextPage === 0 || snapshot.terminalEvidence.nextPage === null) &&
+        !snapshot.filteredVisibilityObserved && !snapshot.optionalMetadataConflictObserved;
     }
     const seen = new Set();
     for (const record of snapshot.records) {
@@ -627,26 +645,7 @@
   }
 
   function persistFollowerState(ownerUid, state, expectedRaw) {
-    const key = followerStorageKey(ownerUid);
-    const serialized = JSON.stringify(state);
-    try {
-      const currentRaw = GM_getValue(key, null);
-      if (currentRaw !== expectedRaw) {
-        return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
-      }
-      GM_setValue(key, serialized);
-      if (GM_getValue(key, null) !== serialized) {
-        return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
-      }
-      return { ok: true };
-    } catch (error) {
-      return {
-        ok: false,
-        failureKind: "PERSISTENCE_ERROR",
-        errorName: error && error.name ? String(error.name) : "Error",
-        rollbackSucceeded: false,
-      };
-    }
+    return persistRelationshipState(followerStorageKey(ownerUid), state, expectedRaw);
   }
 
   // Cross-tab serialization for the follower state's local read-modify-write
@@ -668,15 +667,101 @@
     );
   }
 
+  // In-flight and unanswered requests are not evidence of a successful
+  // removal. Keep them out of the snapshot, backups and event reconciliation.
+  function followerRemovalGuardKey(ownerUid) {
+    return "weiboToolkit.followerRemovalGuard.v1." + ownerUid;
+  }
+
+  function readFollowerRemovalGuard(ownerUid, capturedAt) {
+    try {
+      const raw = GM_getValue(followerRemovalGuardKey(ownerUid), null);
+      if (raw === null) return { capturedAt, uids: new Set() };
+      if (typeof raw !== "string") return null;
+      const guard = JSON.parse(raw);
+      if (
+        !isPlainObject(guard) ||
+        guard.ownerUid !== ownerUid ||
+        typeof guard.capturedAt !== "string" ||
+        !Number.isFinite(Date.parse(guard.capturedAt)) ||
+        !Array.isArray(guard.uids) ||
+        !guard.uids.every((uid) => typeof uid === "string" && normalizeStableUid(uid) === uid)
+      ) return null;
+      // A restored older snapshot cannot resolve a request from a later one.
+      // Preserve the later time even if another UID is removed in the meantime.
+      return Date.parse(guard.capturedAt) < Date.parse(capturedAt)
+        ? { capturedAt, uids: new Set() }
+        : { capturedAt: guard.capturedAt, uids: new Set(guard.uids) };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Reserve before the POST so even a reload cannot make a pending request
+  // retryable. Never hold the state lock while waiting for Weibo.
+  async function setFollowerRemovalGuard(baseline, uid, reserve) {
+    const { ownerUid, latestSnapshot } = baseline.state;
+    const { capturedAt } = latestSnapshot;
+    return withFollowerStateLock(ownerUid, () => {
+      if (reserve) {
+        if (!isCurrentOwner(ownerUid)) {
+          return { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_REMOVAL" };
+        }
+        // Most requests in a batch see the exact state validated on opening.
+        // Clearing event history changes those bytes without replacing the snapshot.
+        if (GM_getValue(followerStorageKey(ownerUid), null) !== baseline.raw) {
+          const fresh = loadFollowerState(ownerUid);
+          if (
+            !fresh.ok ||
+            JSON.stringify(fresh.state.latestSnapshot) !== JSON.stringify(latestSnapshot)
+          ) {
+            return { ok: false, failureKind: "REMOVAL_SNAPSHOT_CHANGED" };
+          }
+        }
+        // A different tab may have finished between preview and lock grant.
+        const loaded = loadFollowerRemovalPending(ownerUid);
+        if (!loaded.ok) return { ok: false, failureKind: "REMOVAL_GUARD_UNAVAILABLE" };
+        const entry = loaded.pending[uid];
+        if (confirmedRemovalApplies(entry, Date.parse(capturedAt))) {
+          return { ok: false, failureKind: "REMOVAL_ALREADY_CONFIRMED" };
+        }
+      }
+      const guard = readFollowerRemovalGuard(ownerUid, capturedAt);
+      if (guard === null) return { ok: false };
+      const { uids } = guard;
+      if (reserve) {
+        if (uids.has(uid)) return { ok: false, failureKind: "REMOVAL_ALREADY_PENDING" };
+        uids.add(uid);
+        // A backup can be newer than the old snapshot but still predate
+        // this POST. Only observations after both can resolve uncertainty.
+        guard.capturedAt = new Date(Math.max(Date.parse(guard.capturedAt), Date.now())).toISOString();
+      } else if (!uids.delete(uid)) {
+        // A newer snapshot may already have superseded this request.
+        return { ok: true };
+      }
+      const key = followerRemovalGuardKey(ownerUid);
+      const raw = uids.size ? JSON.stringify({ ownerUid, capturedAt: guard.capturedAt, uids: [...uids] }) : null;
+      if (raw === null) GM_deleteValue(key);
+      else GM_setValue(key, raw);
+      return { ok: GM_getValue(key, null) === raw };
+    });
+  }
+
   function followerRemovalPendingKey(ownerUid) {
     return FOLLOWER_REMOVAL_PENDING_STORAGE_PREFIX + ownerUid;
+  }
+
+  function confirmedRemovalApplies(entry, snapshotTime) {
+    // A backup from a faster clock can predate the reviewed snapshot yet
+    // appear newer than the confirmation. Require a time later than both.
+    return entry && (entry.confirmedAt >= snapshotTime || entry.snapshotTime >= snapshotTime);
   }
 
   function isValidFollowerRemovalPendingEntry(entry) {
     return Boolean(
       isPlainObject(entry) &&
-        typeof entry.confirmedAt === "number" &&
-        Number.isFinite(entry.confirmedAt)
+        Number.isFinite(entry.confirmedAt) &&
+        (!hasOwn(entry, "snapshotTime") || Number.isFinite(entry.snapshotTime))
     );
   }
 
@@ -700,39 +785,40 @@
     return true;
   }
 
-  // Unreadable or malformed reconciliation state is treated as "nothing pending".
-  // It must never block a removal or a Snapshot: the worst consequence is one
-  // ordinary, neutral disappearance event.
+  // These entries also prevent another tab from repeating a confirmed POST
+  // on the same snapshot. Only a fresh scan may retire malformed entries.
   function loadFollowerRemovalPending(ownerUid) {
+    let raw;
     try {
-      const raw = GM_getValue(followerRemovalPendingKey(ownerUid), null);
-      if (raw === null || typeof raw !== "string") return { pending: {}, raw: null };
-      const state = JSON.parse(raw);
-      if (!isValidFollowerRemovalPendingState(state, ownerUid)) {
-        return { pending: {}, raw };
-      }
-      return { pending: state.pending, raw };
+      raw = GM_getValue(followerRemovalPendingKey(ownerUid), null);
     } catch (_) {
-      return { pending: {}, raw: null };
+      return { ok: false, pending: {} };
     }
+    if (raw === null) return { ok: true, pending: {} };
+    try {
+      const state = typeof raw === "string" && JSON.parse(raw);
+      if (isValidFollowerRemovalPendingState(state, ownerUid)) {
+        return { ok: true, pending: state.pending };
+      }
+    } catch (_) {
+      // The value was readable but not valid JSON.
+    }
+    return { ok: false, malformed: true, pending: {} };
   }
 
   function saveFollowerRemovalPending(ownerUid, pending) {
     try {
       const key = followerRemovalPendingKey(ownerUid);
-      if (Object.keys(pending).length === 0) {
-        GM_deleteValue(key);
-        return { ok: true };
-      }
-      GM_setValue(
-        key,
-        JSON.stringify({
-          schemaVersion: FOLLOWER_REMOVAL_PENDING_SCHEMA_VERSION,
-          ownerUid,
-          pending,
-        })
-      );
-      return { ok: true };
+      const raw = Object.keys(pending).length === 0 ? null : JSON.stringify({
+        schemaVersion: FOLLOWER_REMOVAL_PENDING_SCHEMA_VERSION,
+        ownerUid,
+        pending,
+      });
+      if (raw === null) GM_deleteValue(key);
+      else GM_setValue(key, raw);
+      return GM_getValue(key, null) === raw
+        ? { ok: true }
+        : { ok: false, failureKind: "PERSISTENCE_ERROR" };
     } catch (error) {
       return {
         ok: false,
@@ -756,22 +842,23 @@
   // Unlocked helper: the caller must already hold the follower state lock. The
   // read happens here, inside the transaction, so a concurrently recorded UID is
   // merged instead of overwritten.
-  function mergeConfirmedFollowerRemoval(ownerUid, canonicalUid, nowMs) {
+  function mergeConfirmedFollowerRemoval(ownerUid, canonicalUid, nowMs, snapshotTime) {
     const loaded = loadFollowerRemovalPending(ownerUid);
-    const pending = prunedFollowerRemovalPending(loaded.pending, nowMs);
-    pending[canonicalUid] = { confirmedAt: nowMs };
-    return saveFollowerRemovalPending(ownerUid, pending);
+    if (!loaded.ok) return { ok: false, failureKind: "STORAGE_ERROR" };
+    // Prune on the next scan. A different removal days later must not
+    // re-enable a previously confirmed UID on the same old snapshot.
+    loaded.pending[canonicalUid] = { confirmedAt: nowMs, snapshotTime };
+    return saveFollowerRemovalPending(ownerUid, loaded.pending);
   }
 
   // Called only after a removal response has been fully validated as successful.
-  // A failure here is deliberately non-fatal: the Weibo mutation already
-  // succeeded, so an unavailable lock only costs the later event suppression,
-  // and the disappearance is then reported by ordinary neutral semantics.
-  async function recordConfirmedFollowerRemoval(ownerUid, uid, nowMs) {
+  // A local failure leaves the pre-request guard in place. It never changes
+  // the outcome returned by Weibo.
+  async function recordConfirmedFollowerRemoval(ownerUid, uid, nowMs, snapshotTime) {
     const canonicalUid = normalizeStableUid(uid);
     if (canonicalUid === null || canonicalUid !== uid) return { ok: false };
     return await withFollowerStateLock(ownerUid, async () =>
-      mergeConfirmedFollowerRemoval(ownerUid, canonicalUid, nowMs)
+      mergeConfirmedFollowerRemoval(ownerUid, canonicalUid, nowMs, snapshotTime)
     );
   }
 
@@ -943,27 +1030,17 @@
   async function performFollowerUpdate(onProgress, isCancelled, options = {}) {
     const ownerAtStart = determineCurrentUid();
     if (!ownerAtStart.ok) return ownerAtStart;
-    // Optimistic concurrency control for the whole scan. The durable follower
-    // bytes this scan will be diffed against are read before the first request,
-    // and the commit below refuses unless they are still exactly those bytes.
-    // Only exact identity is safe here: a backup restore may legitimately
-    // replace a newer snapshot with an older historical one, so comparing
-    // capturedAt would accept a baseline that was swapped underneath the scan.
-    // Nothing is written here, and no lock is held across the network.
+    // Event edits are independent. Compare the complete snapshot (including
+    // restored older snapshots) and merge into fresh events at commit.
     const baseline = loadFollowerState(ownerAtStart.uid);
     if (!baseline.ok) return baseline;
-    const scanStartFollowerRaw = baseline.raw;
-    const scan = await scanFollowers(
-      ownerAtStart.uid,
-      onProgress,
-      isCancelled,
-      options
+    const scanStartSnapshot = JSON.stringify(baseline.state.latestSnapshot);
+    const scan = await scanWithVerifiedSession(
+      ownerAtStart.uid, "FOLLOWER_SCAN_CANCELLED",
+      () => scanFollowers(ownerAtStart.uid, onProgress, isCancelled, options),
+      { isCancelled, cancelSignal: options.cancelSignal, beforeFirstRequest: options.beforeFirstRequest }
     );
     if (!scan.ok) return scan;
-    const ownerAfterScan = determineCurrentUid();
-    if (!ownerAfterScan.ok || ownerAfterScan.uid !== ownerAtStart.uid) {
-      return { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_SCAN" };
-    }
     // The whole scan is finished before the lock is taken. Everything below is a
     // short local transaction over freshly read state: nothing computed before
     // the lock is written back, so a removal another tab confirmed meanwhile is
@@ -981,14 +1058,13 @@
             requestsMade: scan.requestsMade,
           };
         }
+        if (!isCurrentOwner(ownerAtStart.uid)) {
+          return { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_SCAN" };
+        }
         const fresh = loadFollowerState(ownerAtStart.uid);
         if (!fresh.ok) return fresh;
-        // The baseline this scan was computed against must still be the stored
-        // one. If it is not, the scan is discarded whole: no diff, no events, no
-        // snapshot write and no removal-pending consumption. Carrying no reason
-        // code keeps the follower failure text exactly the accurate one.
-        if (fresh.raw !== scanStartFollowerRaw) {
-          return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
+        if (JSON.stringify(fresh.state.latestSnapshot) !== scanStartSnapshot) {
+          return { ok: false, failureKind: "CONCURRENT_MODIFICATION", reason: "SNAPSHOT_CHANGED_DURING_SCAN" };
         }
         if (fresh.state.latestSnapshot !== null) {
           const storedTime = Date.parse(fresh.state.latestSnapshot.capturedAt);
@@ -1016,9 +1092,18 @@
           fresh.raw
         );
         if (!persisted.ok) return persisted;
+        // A successful scan is the only operation that retires the whole
+        // previous snapshot's guard. A failed scan must leave it in place.
+        const guardKey = followerRemovalGuardKey(ownerAtStart.uid);
+        try {
+          if (GM_getValue(guardKey, null) !== null) GM_deleteValue(guardKey);
+        } catch (_) {
+          // The new snapshot is already durable. A stale guard is also
+          // excluded by capturedAt when the hygiene view next opens.
+        }
         // Only a persisted successful Snapshot may consume reconciliation state,
         // and it is stored separately from the Snapshot itself.
-        if (prepared.pendingRemovalsChanged) {
+        if (prepared.pendingRemovalsChanged || pendingBefore.malformed) {
           saveFollowerRemovalPending(
             ownerAtStart.uid,
             prepared.pendingRemovals
@@ -1029,6 +1114,7 @@
     );
     if (!committed.ok) return committed;
     const prepared = committed.prepared;
+    if (activeProfileContext) setTimeout(() => refreshActiveProfile(ownerAtStart.uid), 0);
     return {
       ok: true,
       ownerUid: ownerAtStart.uid,

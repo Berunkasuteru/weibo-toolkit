@@ -14,8 +14,9 @@ const {
 } = require("./friend-notes-fixture");
 
 const NAMES = [
-  "ensureProfileFriendNotes",
-  "showFriendNotesManager",
+  "ensureProfileFriendNotes", "findProfileExtrasInsertionPoint",
+  "rebuildProfileFriendNotes", "shouldProtectPageUnload", "openProfileNicknamePopover",
+  "showFriendNotesManager", "deriveFriendNoteEntries",
   "showFriendNoteDetail",
   "buildFriendNoteEditor",
   "saveFriendNote",
@@ -24,7 +25,8 @@ const NAMES = [
   "loadPageCleanupPreferences",
   "closePanel",
   "setPanelExitLocked",
-  "showToolkitHome",
+  "showToolkitHome", "showAutoUpdateSettings", "refreshOpenToolkitHome", "installToolkitLauncher",
+  "mockManualOwner: (uid) => { manualRadarRun = manualFollowerRun = uid ? { ownerUid: uid } : null; updateRunning = followerUpdateRunning = Boolean(uid); }",
   "renderEvents",
   "renderFollowerEvents",
   "showFollowerRemovalLog",
@@ -55,10 +57,16 @@ const notesState = (entries) => ({
 function openProfileTab(browser, preferences = {}) {
   const dom = createFakeDocument();
   const skeleton = mountProfileSkeleton(dom.document);
+  const timers = new Map();
   const tab = openTab(browser, NAMES, {
     ownerUid: OWNER,
-    context: { document: dom.document, MutationObserver: dom.MutationObserver },
+    context: {
+      document: dom.document, MutationObserver: dom.MutationObserver,
+      setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+      clearTimeout(fn) { timers.delete(fn); },
+    },
   });
+  tab.timers = timers;
   tab.document = dom.document;
   tab.skeleton = skeleton;
   tab.product.setPagePreferences({
@@ -87,6 +95,162 @@ const statusText = (root) =>
   findAll(root, (node) => node.getAttribute("role") === "status")
     .map((node) => node.textContent)
     .join(" ");
+
+async function independentAutoSettings() {
+  const browser = createSharedBrowser();
+  const tab = openProfileTab(browser);
+  const root = tab.document.body;
+  const select = (label) => findAll(root, (node) => node.tagName === "SELECT" && node.getAttribute("aria-label") === label)[0];
+  for (const [module, title, other, otherTitle] of [
+    ["friendRadar", "关系雷达", "followerSnapshot", "粉丝快照"],
+    ["followerSnapshot", "粉丝快照", "friendRadar", "关系雷达"],
+  ]) {
+    for (const field of ["autoOutcome", "autoAttempt", "autoInterval"]) {
+      const key = `weiboToolkit.${module}.${field}.v1.${OWNER}`;
+      browser.storage.set(key, "damaged");
+      tab.product.showAutoUpdateSettings();
+      const affected = select(title + "自动更新间隔");
+      const independent = select(otherTitle + "自动更新间隔");
+      assert(select("外观") && root.textContent.includes("无法读取") && independent && !independent.disabled,
+        "one unreadable automatic update field leaves theme and the other module available");
+      assert(affected && Boolean(affected.disabled) === (field === "autoInterval"),
+        "an unreadable interval is not silently treated as disabled or replaced");
+      independent.value = "72";
+      await independent.dispatch("change");
+      assert(browser.storage.get(`weiboToolkit.${other}.autoInterval.v1.${OWNER}`) === 72 &&
+        browser.storage.get(key) === "damaged", "saving the independent interval preserves damaged metadata");
+      browser.storage.delete(key);
+    }
+  }
+}
+
+async function homeAndPanelFocus() {
+  const tab = openProfileTab(createSharedBrowser());
+  const doc = tab.document;
+  const root = doc.body;
+  const keyboard = (key, target, extra) => doc.dispatch("keydown", {
+    key, target, stopPropagation() {}, ...extra,
+  });
+  tab.product.mockManualOwner(OTHER);
+  tab.product.showToolkitHome();
+  assert(!root.textContent.includes("自动更新中") && !root.textContent.includes("后台自动更新正在进行") &&
+    findButton(root, "立即更新").disabled && findButton(root, "更新粉丝快照").disabled,
+    "a different account's manual scans do not masquerade as this account's automatic updates");
+  tab.product.mockManualOwner(null);
+  const body = doc.querySelector(".wfr-body");
+  body.scrollTop = 88;
+  findButton(root, "查看事件").focus();
+  tab.product.refreshOpenToolkitHome();
+  assert(doc.activeElement === findButton(root, "查看事件") && doc.querySelector(".wfr-body").scrollTop === 88,
+    "refreshing the open home preserves both keyboard position and scroll position");
+  root.focus();
+  await keyboard("Tab", root);
+  assert(doc.activeElement === findButton(root, "关闭"), "Tab recovers focus when a disabled control dropped it to body");
+  const summary = doc.createElement("p");
+  summary.setAttribute("tabindex", "-1");
+  const next = doc.createElement("button");
+  doc.querySelector(".wfr-body").append(summary, next);
+  summary.focus();
+  let prevented = false;
+  await keyboard("Tab", summary, { preventDefault() { prevented = true; } });
+  assert(!prevented || doc.activeElement === next, "Tab on a focused summary does not skip the action after it");
+  root.focus();
+  await keyboard("Escape", root, { isComposing: true });
+  assert(doc.querySelector(".wfr-body"), "IME Escape leaves the dialog open");
+  await keyboard("Escape", root);
+  assert(!doc.querySelector(".wfr-body") && doc.listenerCount() === 0, "Escape closes even after focus loss and releases the listener");
+}
+
+async function suspendedProfileDraft() {
+  const browser = createSharedBrowser();
+  const view = openProfileTab(browser);
+  const trigger = view.document.createElement("button");
+  view.document.body.append(trigger);
+  view.product.openProfileNicknamePopover(trigger, ["曾用名"]);
+  trigger.focus();
+  let prevented = false;
+  await view.document.dispatch("keydown", { key: "Tab", target: trigger, preventDefault: () => { prevented = true; } });
+  assert(!prevented && view.document.activeElement === trigger, "nickname history cannot trap Tab outside its popover");
+  await view.document.dispatch("click", { target: view.document.body });
+  view.visit("/u/" + LAN);
+  await findButton(view.panel(), "添加备注与标签").click();
+  const input = textarea(view.panel());
+  input.value = "暂存的备注";
+  await input.dispatch("input");
+  view.product.setPagePreferences({ showProfileExtras: true, showProfileFriendNotes: true });
+  view.product.rebuildProfileFriendNotes();
+  assert(textarea(view.panel()) === input, "display changes preserve the editing context");
+  view.visit("/u/" + OTHER);
+  assert(!textarea(view.panel()) && view.product.shouldProtectPageUnload(), "draft is hidden and protected on another route");
+  view.ownerUid = "9001";
+  view.visit("/u/" + LAN);
+  assert(!textarea(view.panel()), "profile drafts cannot cross signed-in accounts");
+  browser.storage.set(notesKey(OWNER), JSON.stringify(notesState([[LAN, "备份中的版本"]])));
+  view.ownerUid = OWNER;
+  view.visit("/u/" + LAN);
+  assert(textarea(view.panel()).value === "暂存的备注", "returning recovers the original draft");
+  await findButton(view.panel(), "保存").click();
+  assert(view.panel().textContent.includes("已被其他标签页修改") && textarea(view.panel()).value === "暂存的备注" &&
+    JSON.parse(browser.storage.get(notesKey(OWNER))).notes[LAN].note === "备份中的版本",
+    "restoring a backup cannot silently rebase a draft onto the restored record");
+  await findButton(view.panel(), "取消").click();
+  assert(!view.product.shouldProtectPageUnload(), "a resolved draft no longer protects page unload");
+}
+
+function customProfileDiscovery() {
+  const tab = openProfileTab(createSharedBrowser());
+  const { main, header, tabs } = tab.skeleton;
+  const post = tab.document.createElement("article");
+  for (const label of ["精选", "微博", "视频"]) {
+    const span = tab.document.createElement("span");
+    span.textContent = label;
+    post.append(span);
+  }
+  main.append(post);
+  assert(tab.product.findProfileExtrasInsertionPoint()?.before === tabs,
+    "posts cannot impersonate or outrank the profile tab strip");
+  const link = tab.document.createElement("a");
+  link.href = "/u/" + OWNER;
+  header.append(link);
+  assert(!tab.visit("/custom-slug") && !tab.panels().length, "a stale self header exposes no other user's notes");
+  link.href = "/u/" + LAN;
+  const job = [...tab.timers].find(([, ms]) => ms === 250);
+  assert(job, "a custom profile can replace the previous header after routing");
+  job[0]();
+  assert(tab.panels().length === 1, "the delayed header is discovered");
+}
+
+async function replacedCustomProfile() {
+  const browser = createSharedBrowser();
+  const tab = openProfileTab(browser);
+  const link = tab.document.createElement("a");
+  link.href = "/u/" + LAN;
+  tab.skeleton.header.append(link);
+  assert(tab.visit("/custom-slug"), "a custom profile has one verified author");
+  await findButton(tab.panel(), "添加备注与标签").click();
+  const draft = textarea(tab.panel());
+  draft.value = "留给原作者";
+  await draft.dispatch("input");
+  const notify = (target) => {
+    const observer = tab.document.observers.find((item) => item.connected);
+    const options = observer.targets.get(target);
+    assert(options && !observer.targets.get(tab.document.body)?.subtree, "notice a replaced host without a full-page observer");
+    if (target === tab.skeleton.header) {
+      assert(options.subtree && options.attributeFilter.includes("href"), "track recycled author links in the header");
+    }
+    observer.callback([{ target }]);
+    for (const [fn, ms] of [...tab.timers]) if (ms === 0 && tab.timers.delete(fn)) fn();
+  };
+  link.href = "/u/" + OTHER;
+  notify(tab.skeleton.header);
+  assert(!textarea(tab.panel()) && tab.product.shouldProtectPageUnload(), "a reused header cannot show the previous author's draft");
+  tab.document.body.removeChild(tab.skeleton.main);
+  tab.skeleton = mountProfileSkeleton(tab.document);
+  link.href = "/u/" + LAN;
+  tab.skeleton.header.append(link);
+  notify(tab.document.body);
+  assert(textarea(tab.panel()) === draft, "replacing the complete main element reattaches the original draft");
+}
 
 async function profilePanel() {
   const browser = createSharedBrowser();
@@ -359,9 +523,14 @@ async function sidebarPreferencesSurviveConcurrentEdits() {
   const browser = createSharedBrowser();
   const key = "weiboToolkit.page.hiddenSidebarTitles.v1";
   const panel = createFakeDocument();
+  const delayed = new Map();
   const products = [createFakeDocument(), panel].map((dom) => {
     const { product } = openTab(browser, [...NAMES, "setSidebarTitleHidden", "showPageSettings"], {
-      context: { document: dom.document, MutationObserver: dom.MutationObserver },
+      context: {
+        document: dom.document, MutationObserver: dom.MutationObserver,
+        setTimeout(fn, ms) { delayed.set(fn, { dom, ms }); return fn; },
+        clearTimeout(fn) { delayed.delete(fn); },
+      },
     });
     product.setPagePreferences(product.loadPageCleanupPreferences());
     return product;
@@ -375,6 +544,32 @@ async function sidebarPreferencesSurviveConcurrentEdits() {
     "two tabs hiding different cards retain both rules");
   await first.setSidebarTitleHidden("本地热议", false);
   assert(JSON.parse(browser.storage.get(key)).join() === "创作者中心", "stale tab removes only its selected title");
+  assert(!panel.document.observers.some((o) => o.targets.get(panel.document.body)?.subtree),
+    "an absent sidebar does not observe the entire document subtree");
+  const sidebar = panel.document.createElement("aside");
+  sidebar.id = "__sidebar";
+  panel.document.body.append(sidebar);
+  for (const [fn, { dom }] of [...delayed]) {
+    if (dom === panel && delayed.delete(fn)) fn();
+  }
+  assert(panel.document.observers.some((o) => o.targets.get(sidebar)?.subtree),
+    "a sidebar inserted after the route change gets its own observer");
+  const mounted = panel.document.observers.find((o) => o.targets.has(sidebar));
+  panel.document.body.removeChild(sidebar);
+  mounted.callback([{ target: panel.document.body }]);
+  for (let i = 0; i < 21; i++) {
+    for (const [fn, { dom, ms }] of [...delayed]) {
+      if (dom === panel && ms === 250 && delayed.delete(fn)) fn();
+    }
+  }
+  const waiting = panel.document.observers.find((o) => o.targets.has(panel.document.body));
+  assert(waiting && !waiting.targets.get(panel.document.body).subtree &&
+    ![...delayed.values()].some(({ dom, ms }) => dom === panel && ms === 250),
+    "a slow sidebar can still appear after bounded discovery without polling or a full-page observer");
+  panel.document.body.append(sidebar);
+  waiting.callback([{ target: panel.document.body }]);
+  assert(panel.document.observers.some((o) => o.targets.get(sidebar)?.subtree),
+    "a late replacement gets its own observer");
   second.showPageSettings("cleanup", true, "创作者中心");
   browser.writeBehavior = (writtenKey) => writtenKey === key ? "drop" : undefined;
   await findButton(panel.document.body, "撤销").click();
@@ -416,6 +611,12 @@ async function manager() {
   });
   const cards = () => findAll(dom.document.body, (node) => node.tagName === "ARTICLE");
 
+  const mixedOffsets = notesState([[LAN, "较早"], [OTHER, "较晚"]]);
+  mixedOffsets.notes[LAN].updatedAt = "2026-09-02T08:00:00+08:00";
+  mixedOffsets.notes[OTHER].updatedAt = "2026-09-02T01:00:00Z";
+  assert(tab.product.deriveFriendNoteEntries(mixedOffsets, null, null)[0].uid === OTHER,
+    "note order compares instants across different UTC offsets");
+
   // First use: guidance, not an empty list, plus direct UID lookup.
   tab.product.showFriendNotesManager();
   assert(
@@ -437,6 +638,10 @@ async function manager() {
   );
   assert(dom.document.activeElement === emptyUidInput && emptyUidInput.getAttribute("aria-invalid") === "true",
     "invalid UID feedback returns focus to the invalid field");
+  emptyUidInput.value = OWNER;
+  await findButton(dom.document.body, "打开档案").click();
+  assert(dom.document.activeElement === emptyUidInput && statusText(dom.document.body).includes("当前登录账号自己") &&
+    !textarea(dom.document.body), "the owner's UID is rejected before an unsavable form can open");
   await findButton(dom.document.body, "取消").click();
   assert(dom.document.activeElement === lookup, "cancelling UID lookup returns focus to its trigger");
   await lookup.click();
@@ -854,6 +1059,36 @@ async function listsRestorePositionAfterChildViews() {
     }
   }
 
+  // Enter and leave nested pages after the login changes. Neither the old
+  // event data nor a saved query may be carried over to the new owner.
+  const timeline = "关系时间线（2 条事件）";
+  for (const action of ["详情", timeline]) {
+    tab.product.renderEvents(OWNER, state, null);
+    await findButton(dom.document.querySelector("article"), action).click();
+    await findButton(dom.document.body, "写档案").click();
+    browser.storage.set(radarKey(OWNER), JSON.stringify({ ...state, events: [] }));
+    await findButton(dom.document.body, "← 返回").click();
+    assert(dom.document.body.textContent.includes("暂无事件") && !dom.document.querySelector("article"),
+      action + ": returning after a restore never resurrects events missing from the replacement");
+    browser.storage.set(radarKey(OWNER), JSON.stringify(state));
+  }
+  for (const [first, second, afterSwitch] of [
+    ["详情", "写档案", "← 返回"],
+    [timeline, "写档案", "← 返回"],
+    ["详情", timeline, "← 返回"],
+    ["详情", null, timeline],
+    ["写档案", null, timeline],
+  ]) {
+    tab.product.renderEvents(OWNER, state, null, "账号");
+    await findButton(dom.document.querySelector("article"), first).click();
+    if (second) await findButton(dom.document.body, second).click();
+    tab.ownerUid = OTHER;
+    await findButton(dom.document.body, afterSwitch).click();
+    assert(dom.document.querySelector(".wfr-home") && !dom.document.body.textContent.includes("账号0"),
+      [first, second, afterSwitch].filter(Boolean).join(" -> ") + " must not reopen another owner's data");
+    tab.ownerUid = OWNER;
+  }
+
   const followerState = {
     schemaVersion: 1, ownerUid: OWNER, latestSnapshot: null,
     events: records.map((record) => ({
@@ -1023,6 +1258,7 @@ async function listViewsShowNotesFilterReadAndExport() {
   });
 
   // 1) Events view: inline Friend Note summary, Note search, type/unread filter, card + detail mark-read.
+  tab.product.installToolkitLauncher();
   tab.product.renderEvents(OWNER, radarState);
   let summaries = findAll(dom.document.body, (node) => node.classList.contains("wfr-card-note-summary"));
   assert(
@@ -1066,6 +1302,7 @@ async function listViewsShowNotesFilterReadAndExport() {
   evCards = findAll(dom.document.body, (node) => node.tagName === "ARTICLE");
   await findButton(evCards[0], "详情").click();
   await findButton(dom.document.body, "标为已读").click();
+  assert(dom.document.querySelector(".wfr-launcher-badge").hidden, "detail mark-read refreshes the launcher without a round trip to the event list");
   persistedRadar = JSON.parse(browser.storage.get(radarKey(OWNER)));
   assert(
     persistedRadar.events.every((e) => e.read === true),
@@ -1296,11 +1533,27 @@ async function listViewsShowNotesFilterReadAndExport() {
     dom.document.body.querySelector("article").textContent.includes("路人乙"),
     "if the read card leaves the filter, focus continues with the next account");
   await findButton(dom.document.body, "详情").click();
+  browser.locksAvailable = false;
+  await findButton(dom.document.body, "标为已读").click();
+  browser.locksAvailable = true;
+  await findButton(dom.document.body, "← 返回").click();
+  assert(findAll(dom.document.body, (n) => n.type === "checkbox")[0]?.checked &&
+    dom.document.body.querySelectorAll("article").length === 1, "detail write failure returns to the preserved event filter");
+  await findButton(dom.document.body, "详情").click();
   browser.beforeGrant = () => { browser.beforeGrant = null; tab.product.closePanel(); };
   await findButton(dom.document.body, "标为已读").click();
   assert(!dom.document.querySelector(".wfr-body") &&
     JSON.parse(browser.storage.get(radarKey(OWNER))).events.every((event) => event.read),
     "completion after closing the detail saves read state without reopening the panel");
+
+  tab.product.renderEvents(OWNER, radarState, null, { unreadOnly: true });
+  await findButton(dom.document.body.querySelector("article"), "详情").click();
+  const replacement = JSON.stringify({ ...radarState, events: [] });
+  browser.storage.set(radarKey(OWNER), replacement);
+  const writesBefore = browser.writes.length;
+  await findButton(dom.document.body, "标为已读").click();
+  assert(browser.writes.length === writesBefore && !dom.document.body.textContent.includes("状态已读"),
+    "marking a removed event cannot rewrite the new state or invent a successful detail");
 
   const mixedOffsets = {
     ...followerState,
@@ -1325,8 +1578,12 @@ async function listViewsShowNotesFilterReadAndExport() {
   }));
   tab.product.showFollowerRemovalLog();
   const logSearch = dom.document.querySelector(".wfr-search");
+  await logSearch.dispatch("compositionstart");
+  logSearch.value = "luren";
+  await logSearch.dispatch("input", { isComposing: true });
+  assert(dom.document.body.querySelectorAll("article").length === 2, "IME candidates do not refilter the log");
   logSearch.value = OTHER;
-  await logSearch.dispatch("input");
+  await logSearch.dispatch("compositionend");
   await findButton(dom.document.body, "导出匹配的 1 条（CSV）").click();
   assert(downloads.at(-1).content.includes("路人乙") && !downloads.at(-1).content.includes("阿岚Lan"),
     "removal log CSV includes only matching records");
@@ -1352,11 +1609,16 @@ async function listViewsShowNotesFilterReadAndExport() {
 }
 
 (async () => {
+  await independentAutoSettings();
+  await homeAndPanelFocus();
   await sidebarPreferencesSurviveConcurrentEdits();
   await lockedPanelIsNotReplaced();
   await unsavedNoteGuardAndCallerReturn();
   await listsRestorePositionAfterChildViews();
   await listViewsShowNotesFilterReadAndExport();
+  customProfileDiscovery();
+  await suspendedProfileDraft();
+  await replacedCustomProfile();
   await profilePanel();
   await observedFactsAreNotDuplicated();
   await manager();

@@ -120,4 +120,30 @@ assert(
   "overview Markdown export must escape Markdown cells cleanly and include Friend Notes"
 );
 
+for (const text of ["  =1+1", "\n@value", "\u3000-12", " \tplain", "\ufeff+3"]) {
+  assert(buildExportCsv(["值"], [[text]]).includes("\"'" + text + "\""), "protect leading whitespace in CSV");
+}
+const cell = buildExportMarkdownTable(["值"], [["甲\r乙<img src=x>![外链](https://example.com)\x60代码\x60 &lt;"]])[2];
+assert(!/[\r\n<>]/.test(cell) && !cell.includes("![") && cell.includes("&amp;lt;") && cell.includes("\\\x60代码"),
+  "a cell cannot start a new row or embed HTML, images or code");
+const { normalizePrivateMessageText, buildPrivateMessageMarkdown } =
+  loadProductFunctions(["normalizePrivateMessageText", "buildPrivateMessageMarkdown"]);
+for (const [raw, expected] of [
+  ["x<y 明天见", "x<y 明天见"], ["vector<int>", "vector<int>"],
+  ["<https://example.com>", "<https://example.com>"],
+  ["甲<br />乙\r丙<img alt='[笑]' src='unused'>", "甲\n乙\n丙[笑]"],
+]) {
+  assert(normalizePrivateMessageText(raw) === expected, "preserve message text and emoji labels: " + raw);
+}
+
+const transcript = buildPrivateMessageMarkdown([
+  { speaker: "A", markers: [], timestamp: { compact: false, source: "unknown" },
+    body: normalizePrivateMessageText("x<y [笑] <img src='unused'> ![图](https://example.invalid/)") },
+  { speaker: "B", markers: ["I1"], timestamp: { compact: false, source: "unknown" }, body: "" },
+], "NATURAL_END");
+assert(!transcript.includes("<img") && !transcript.includes("![") &&
+  transcript.includes("x<y [笑] \\x3Cimg src='unused'> \\x21[图]"),
+  "literal tags and Markdown images stay inert in exported private messages");
+assert(transcript.endsWith("\tB|I1\t\n"), "the last record keeps an empty body field for an image-only message");
+
 console.log("CSV export safety invariants passed");

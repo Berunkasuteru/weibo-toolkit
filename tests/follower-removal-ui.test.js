@@ -1,7 +1,7 @@
 "use strict";
 
 const {
-  assert, followerKey, notesKey, createSharedBrowser, openTab, createFakeDocument, findAll, findButton,
+  assert, followerKey, notesKey, sessionHomeResponse, createSharedBrowser, openTab, createFakeDocument, findAll, findButton,
 } = require("./friend-notes-fixture");
 
 const OWNER = "1001";
@@ -12,8 +12,7 @@ const response = (body) => ({
   text: async () => body,
 });
 
-function openHygiene() {
-  const browser = createSharedBrowser();
+function openHygiene(browser = createSharedBrowser(), timers = {}) {
   const { document, MutationObserver } = createFakeDocument();
   document.cookie = "XSRF-TOKEN=test-token";
   // The shared DOM only models the methods its earlier tests need. Card updates
@@ -32,45 +31,32 @@ function openHygiene() {
     };
     return node;
   };
-  const records = Array.from({ length: 60 }, (_, index) => ({
-    uid: String(2001 + index), screenName: `粉丝${2001 + index}`,
-    ownerFollowing: false, followMe: true, followersCount: 0, friendsCount: 0,
-    statusesCount: 0, createdAt: null, verified: false, verifiedType: -1,
-    sourceText: null, optionalMetadataConflict: false,
-  }));
-  browser.storage.set(followerKey(OWNER), JSON.stringify({
-    schemaVersion: 1, ownerUid: OWNER, events: [], latestSnapshot: {
-      schemaVersion: 1, ownerUid: OWNER, capturedAt: "2026-10-06T00:00:00.000Z",
-      completion: "COMPLETE_API_VISIBLE", pageSizeRequested: 20, dataPagesRead: 3,
-      terminalVerificationRequests: 1, requestsMade: 4, rawRecordCount: 60,
-      uniqueRecordCount: 60, crossPageDuplicateCount: 0,
-      hasFilteredFansState: "FALSE", sinkStrategyState: "FALSE",
-      filteredVisibilityObserved: false, optionalMetadataConflictObserved: false,
-      totalNumber: 60, displayTotalNumber: 60, followersCount: 60,
-      terminalEvidence: { page: 4, recordCount: 0, previousCursor: 60, nextCursor: 0, nextPage: 0 },
-      records,
-    },
-  }));
+  if (!browser.storage.has(followerKey(OWNER))) seedFollowers(browser, OWNER);
   const calls = [];
   const menus = new Map();
+  const account = { uid: OWNER };
   const tab = openTab(browser, [
-    "showFollowerHygiene", "closePanel", "registerMenuCommands",
+    "showFollowerHygiene", "closePanel", "registerMenuCommands", "shouldProtectPageUnload",
     "observeHygieneState: (observe) => { const build = buildFollowerHygieneCard; buildFollowerHygieneCard = (match, state) => { observe(state); return build(match, state); }; }",
   ], {
     ownerUid: OWNER,
     context: {
-      document, MutationObserver,
+      document, MutationObserver, AbortController,
       unsafeWindow: {
-        $CONFIG: { uid: OWNER }, $VERSION: { CLIENT: "test", SERVER: "test" },
+        $CONFIG: account, $VERSION: { CLIENT: "test", SERVER: "test" },
         navigator: { locks: browser.lockManager },
       },
       GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
       fetch(href, options) {
+        if (href === "https://weibo.com/") {
+          return browser.fetchHome ? browser.fetchHome(options) : sessionHomeResponse(OWNER);
+        }
         assert(new URL(href).pathname === "/ajax/profile/destroyFollowers", "only a removal is expected");
         assert(options.method === "POST", "removals must stay POST requests");
         return new Promise((resolve) => calls.push({ uid: options.body.get("uid"), resolve }));
       },
       setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds === 3000 ? 0 : milliseconds),
+      ...timers,
     },
   });
   let removalState;
@@ -82,14 +68,44 @@ function openHygiene() {
   const checkbox = (card) => findAll(card, (node) => node.tagName === "INPUT" && node.type === "checkbox")[0];
   const overlay = () => findAll(document.body, (node) => node.classList.contains("wfr-overlay"))[0];
   const count = () => findAll(document.body, (node) => node.classList.contains("wfr-selection-count"))[0].textContent;
-  const filter = findAll(document.body, (node) => node.tagName === "LABEL" && node.textContent === "未关注 TA")[0].childNodes[0];
-  return { browser, document, tab, calls, menus, cards, checkbox, overlay, count, filter,
+  return { browser, document, tab, calls, menus, cards, checkbox, overlay, count, account,
+    get filter() {
+      return findAll(document.body, (node) => node.tagName === "LABEL" && node.textContent === "未关注 TA")[0].childNodes[0];
+    },
     state: () => removalState };
 }
 
-async function selectAcrossPages(view) {
+function seedFollowers(browser, ownerUid) {
+  const records = Array.from({ length: 60 }, (_, index) => ({
+    uid: String(2001 + index), screenName: `粉丝${2001 + index}`,
+    ownerFollowing: false, followMe: true, followersCount: 0, friendsCount: 0,
+    statusesCount: 0, createdAt: null, verified: false, verifiedType: -1,
+    sourceText: null, optionalMetadataConflict: false,
+  }));
+  const capturedAt = "2026-10-06T00:00:00.000Z";
+  browser.storage.set(followerKey(ownerUid), JSON.stringify({
+    schemaVersion: 1, ownerUid, events: [], latestSnapshot: {
+      schemaVersion: 1, ownerUid, capturedAt,
+      completion: "COMPLETE_API_VISIBLE", pageSizeRequested: 20, dataPagesRead: 3,
+      terminalVerificationRequests: 1, requestsMade: 4, rawRecordCount: 60,
+      uniqueRecordCount: 60, crossPageDuplicateCount: 0,
+      hasFilteredFansState: "FALSE", sinkStrategyState: "FALSE",
+      filteredVisibilityObserved: false, optionalMetadataConflictObserved: false,
+      totalNumber: 60, displayTotalNumber: 60, followersCount: 60,
+      terminalEvidence: { page: 4, recordCount: 0, previousCursor: 60, nextCursor: 0, nextPage: 0 },
+      records,
+    },
+  }));
+  return capturedAt;
+}
+
+async function showUnfollowed(view) {
   view.filter.checked = true;
   await view.filter.dispatch("change");
+}
+
+async function selectAcrossPages(view) {
+  await showUnfollowed(view);
   let input = view.checkbox(view.cards()[0]);
   input.checked = true;
   await input.dispatch("change");
@@ -99,6 +115,570 @@ async function selectAcrossPages(view) {
   await input.dispatch("change");
   assert(view.count() === "已选择：2 / 200", "both reviewed pages contribute to the selection");
   return input;
+}
+
+async function hygieneReturnsStayWithOwner() {
+  for (const path of ["note", "log", "log-note"]) {
+    const view = openHygiene();
+    const root = view.document.body;
+    const removedAt = seedFollowers(view.browser, "1002");
+    for (const ownerUid of [OWNER, "1002"]) {
+      view.browser.storage.set("weiboToolkit.followerRemovalLog.v1." + ownerUid, JSON.stringify({
+        schemaVersion: 1, ownerUid,
+        entries: [{ uid: "2051", screenName: "共同粉丝", removedAt }],
+      }));
+    }
+    await selectAcrossPages(view);
+    if (path !== "note") await findButton(root, "移除记录").click();
+    if (path === "log-note") {
+      const query = root.querySelector(".wfr-search");
+      query.value = "共同";
+      await query.dispatch("input");
+    }
+    if (path !== "log") await findButton(view.cards()[0], "写档案").click();
+    view.account.uid = "1002";
+    await findButton(root, "← 返回").click();
+    assert(root.querySelector(".wfr-home"), path + ": Back after switching accounts must go home");
+    await findButton(root, "粉丝体检").click();
+    assert(!view.filter.checked && view.count() === "已选择：0 / 200", "no filters or selections cross owners");
+    await showUnfollowed(view);
+    assert(view.cards().every((card) => !view.checkbox(card).checked) && view.calls.length === 0,
+      "even overlapping followers start unchecked");
+  }
+}
+
+async function removalRequiresCurrentSession() {
+  const guard = "weiboToolkit.followerRemovalGuard.v1." + OWNER;
+  for (const step of ["single", "second", "stop"]) {
+    const browser = createSharedBrowser();
+    let checks = 0;
+    let signal;
+    browser.fetchHome = (options) => {
+      checks += 1;
+      if (step === "stop") {
+        signal = options.signal;
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("abort"))));
+      }
+      return sessionHomeResponse(step === "second" && checks === 1 ? OWNER : "1002");
+    };
+    const view = openHygiene(browser);
+    const root = view.document.body;
+    const single = step === "single";
+    if (single) {
+      await showUnfollowed(view);
+      await findButton(view.cards()[0], "移除粉丝").click();
+    } else {
+      await selectAcrossPages(view);
+      await findButton(root, "移除所选粉丝").click();
+    }
+    assert(!checks && !view.calls.length, "review alone is local");
+    const running = findButton(root, single ? "确认移除" : "确认移除 2 个").click();
+    await tick();
+    if (step === "stop") {
+      await findButton(root, "停止后续操作").click();
+      assert(signal?.aborted, "stopping a batch aborts an outstanding session check");
+    }
+    if (step === "second") view.calls[0].resolve(response('{"ok":1}'));
+    else view.calls[0]?.resolve(response('{"ok":0}'));
+    await running;
+    assert(view.account.uid === OWNER && checks === (step === "second" ? 2 : 1) &&
+      view.calls.length === (step === "second" ? 1 : 0), "verify the current session before each POST");
+    assert(!browser.storage.has(guard) && !view.tab.product.shouldProtectPageUnload(),
+      "no uncertain reservation or stuck panel for an unsent request");
+    if (step !== "stop") assert(root.textContent.includes("刷新") && root.textContent.includes("未执行"),
+      "a stale session gives recovery instructions without claiming a request was sent");
+    if (step === "second") assert(root.textContent.includes("成功1") && root.textContent.includes("未执行1"),
+      "earlier removals keep their known outcome");
+  }
+}
+
+async function singleRemovalHoldsPanel() {
+  const view = openHygiene();
+  const root = view.document.body;
+  await showUnfollowed(view);
+  await findButton(view.cards()[0], "移除粉丝").click();
+  const first = findButton(view.cards()[0], "确认移除").click();
+  await tick();
+  view.calls[0].resolve(response('{"ok":1}'));
+  await first;
+  const held = view.overlay();
+  const refresh = findButton(view.cards()[0], "更新粉丝快照");
+  const next = findButton(root, "下一页");
+  const selected = view.checkbox(view.cards()[2]);
+  await findButton(view.cards()[1], "移除粉丝").click();
+  const running = findButton(view.cards()[1], "确认移除").click();
+  await tick();
+  const controls = [refresh, next, selected, view.filter, ...["关闭", "← 返回", "移除记录", "按顺序选满"]
+    .map((name) => findButton(root, name))];
+  assert(controls.every((button) => button.disabled) && view.tab.product.shouldProtectPageUnload(),
+    "single removal holds navigation, filters, cards, pagination, bulk actions and page unload");
+  view.tab.product.closePanel();
+  view.menus.get("Weibo Toolkit：打开工具箱")();
+  await next.click();
+  await refresh.click();
+  assert(view.overlay() === held && view.calls.length === 2, "neither a menu nor an old refresh may replace the panel");
+  view.calls[1].resolve(response('{"ok":0}'));
+  await running;
+  assert(controls.every((button) => !button.disabled) && !view.tab.product.shouldProtectPageUnload(),
+    "a known failure releases the controls and the unload guard");
+  assert(!findButton(view.cards()[1], "移除粉丝").disabled && findButton(root, "上一页").disabled,
+    "a rejected request stays retryable, without enabling unavailable controls");
+  assert(!view.browser.storage.has("weiboToolkit.followerRemovalGuard.v1." + OWNER),
+    "neither confirmed success nor explicit rejection leaves an unresolved request");
+}
+
+async function removalRequiresExclusiveReservation() {
+  const view = openHygiene();
+  const other = openHygiene(view.browser);
+  await showUnfollowed(view);
+  await showUnfollowed(other);
+  for (const tab of [view, other]) await findButton(tab.cards()[0], "移除粉丝").click();
+  const running = findButton(view.cards()[0], "确认移除").click();
+  await tick();
+  assert(view.calls.length === 1, "the first tab has sent its request");
+  const duplicate = findButton(other.cards()[0], "确认移除").click();
+  await tick();
+  assert(!other.calls.length && !other.checkbox(other.cards()[0]),
+    "a tab already open on the same snapshot cannot send the same request");
+  await duplicate;
+  view.calls[0].resolve(response("unknown"));
+  await running;
+
+  other.browser.writeBehavior = () => "drop";
+  await findButton(other.cards()[1], "移除粉丝").click();
+  const blocked = findButton(other.cards()[1], "确认移除").click();
+  await tick();
+  assert(!other.calls.length && other.cards()[1].textContent.includes("未发送请求"),
+    "a silently dropped reservation must fail before the POST");
+  await blocked;
+  assert(!other.tab.product.shouldProtectPageUnload(), "a storage failure releases the panel");
+}
+
+async function removalAndSnapshotChangesAreExclusive() {
+  const view = openHygiene();
+  await showUnfollowed(view);
+  const key = "weiboToolkit.followerRemovalPending.v1." + OWNER;
+  view.browser.writeBehavior = (storageKey) => storageKey === key ? "drop" : undefined;
+  await findButton(view.cards()[0], "移除粉丝").click();
+  const running = findButton(view.cards()[0], "确认移除").click();
+  await tick();
+  assert(view.calls.length === 1, "the confirmed request was sent");
+  const other = openTab(view.browser, ["withRelationshipTaskLock"], { ownerUid: OWNER }).product;
+  const lock = await other.withRelationshipTaskLock(OWNER, () => ({ ok: true }));
+  view.calls[0].resolve(response('{"ok":1}'));
+  await running;
+  assert(lock.failureKind === "UPDATE_ALREADY_RUNNING", "a scan or restore cannot replace the snapshot during the POST");
+  assert(view.cards()[0].textContent.includes("已移除"), "a dropped local confirmation does not change the API result");
+  view.tab.product.closePanel();
+  view.tab.product.showFollowerHygiene();
+  await showUnfollowed(view);
+  const first = view.cards().find((card) => card.textContent.includes("粉丝2001"));
+  assert(!first || !view.checkbox(first), "a dropped local confirmation never makes the removed account retryable");
+  assert((await other.withRelationshipTaskLock(OWNER, () => ({ ok: true }))).ok, "the task lock is released");
+}
+
+async function confirmedRemovalFollowsReviewedSnapshot() {
+  let now = Date.parse("2026-10-05T12:00:00Z");
+  class Clock extends Date {
+    static now() { return now; }
+  }
+  // The snapshot came from a device with a clock ahead of this one.
+  const view = openHygiene(createSharedBrowser(), { Date: Clock });
+  const stale = openHygiene(view.browser, { Date: Clock });
+  await showUnfollowed(view);
+  await showUnfollowed(stale);
+  await findButton(stale.cards()[0], "移除粉丝").click();
+  for (const index of [0, 1]) {
+    await findButton(view.cards()[index], "移除粉丝").click();
+    const run = findButton(view.cards()[index], "确认移除").click();
+    await tick();
+    view.calls[index].resolve(response('{"ok":1}'));
+    await run;
+    now += 10 * 86400000;
+  }
+  const retry = findButton(stale.cards()[0], "确认移除").click();
+  await tick();
+  stale.calls[0]?.resolve(response('{"ok":0}'));
+  await retry;
+  const fresh = openHygiene(view.browser);
+  await showUnfollowed(fresh);
+  assert(!stale.calls.length && !fresh.cards().some((card) => card.textContent.includes("粉丝2001")),
+    "clock skew and reconciliation expiry cannot re-enable a confirmed UID on the reviewed snapshot");
+
+  // An older backup from the same fast clock can also appear to postdate
+  // the confirmation. Only an observation later than both times is fresh.
+  const key = followerKey(OWNER);
+  const state = JSON.parse(view.browser.storage.get(key));
+  for (const [capturedAt, selectable] of [
+    ["2026-10-05T18:00:00.000Z", false],
+    ["2026-10-06T01:00:00.000Z", true],
+  ]) {
+    state.latestSnapshot.capturedAt = capturedAt;
+    view.browser.storage.set(key, JSON.stringify(state));
+    const restored = openHygiene(view.browser, { Date: Clock });
+    await showUnfollowed(restored);
+    const canSelect = (uid) => restored.cards().some((card) =>
+      card.textContent.includes("粉丝" + uid) && restored.checkbox(card));
+    assert(canSelect("2001") === selectable && !canSelect("2002"),
+      capturedAt + ": a restored snapshot must be newer than the reviewed snapshot and the confirmed removal");
+  }
+}
+
+async function unreadableRemovalConfirmations() {
+  const key = "weiboToolkit.followerRemovalPending.v1." + OWNER;
+  for (const stage of ["reserve", "confirm"]) {
+    const view = openHygiene();
+    await showUnfollowed(view);
+    const original = JSON.stringify({
+      schemaVersion: 1, ownerUid: OWNER,
+      pending: { [stage === "reserve" ? "2001" : "2002"]: { confirmedAt: Date.now() } },
+    });
+    view.browser.storage.set(key, original);
+    await findButton(view.cards()[0], "移除粉丝").click();
+    const fail = (name) => name === key;
+    if (stage === "reserve") view.browser.failRead = fail;
+    const running = findButton(view.cards()[0], "确认移除").click();
+    await tick();
+    view.browser.failRead = fail;
+    view.calls[0]?.resolve(response('{"ok":1}'));
+    await running;
+    assert(view.calls.length === (stage === "reserve" ? 0 : 1) && view.browser.storage.get(key) === original,
+      stage + ": a read failure cannot authorize a duplicate removal or discard another confirmation");
+    view.browser.failRead = null;
+    const reopened = openHygiene(view.browser);
+    await showUnfollowed(reopened);
+    assert(!reopened.cards().some((card) => card.textContent.includes("粉丝2001") && reopened.checkbox(card)),
+      "an unrecorded success stays protected after reopening");
+  }
+}
+
+async function batchSummaryAfterStorageFailure() {
+  const view = openHygiene();
+  const root = view.document.body;
+  await showUnfollowed(view);
+  const input = view.checkbox(view.cards()[0]);
+  input.checked = true;
+  await input.dispatch("change");
+  await findButton(root, "移除所选粉丝").click();
+  const running = findButton(root, "确认移除 1 个").click();
+  await tick();
+  view.browser.failRead = (key) => key === "weiboToolkit.followerRemovalPending.v1." + OWNER;
+  view.calls[0].resolve(response('{"ok":1}'));
+  await running;
+  assert(root.textContent.includes("成功1") && root.textContent.includes("无法读取移除保护记录") &&
+    !root.textContent.includes("选满下一批") && !view.tab.product.shouldProtectPageUnload(),
+    "a failed refresh still shows the confirmed result without offering the next batch");
+}
+
+async function stopWhileReservingSendsNothing() {
+  const view = openHygiene();
+  const root = view.document.body;
+  await selectAcrossPages(view);
+  await findButton(root, "移除所选粉丝").click();
+  let grant;
+  view.browser.beforeGrant = () => new Promise((resolve) => { grant = resolve; });
+  const running = findButton(root, "确认移除 2 个").click();
+  await tick();
+  assert(grant && !view.calls.length, "the first request is waiting for the lock");
+  view.browser.beforeGrant = null;
+  await findButton(root, "停止后续操作").click();
+  grant();
+  await tick();
+  assert(!view.calls.length, "a stop requested before the lock was granted must prevent the POST");
+  await running;
+  assert(view.count() === "已选择：2 / 200" && root.textContent.includes("已停止后续操作。") &&
+    !view.browser.storage.has("weiboToolkit.followerRemovalGuard.v1." + OWNER),
+    "the stopped batch preserves every unexecuted account without quarantining it");
+}
+
+async function editedNoteInvalidatesBatchPreview() {
+  const view = openHygiene();
+  const root = view.document.body;
+  const change = (note) => {
+    const t = "2026-10-06T05:00:00Z";
+    view.browser.storage.set(notesKey(OWNER), JSON.stringify({
+      schemaVersion: 1, ownerUid: OWNER,
+      notes: { "2001": { note, tags: [], createdAt: t, updatedAt: t } },
+    }));
+  };
+  change("之前的备注");
+  await selectAcrossPages(view);
+  await findButton(root, "移除所选粉丝").click();
+  const confirm = findButton(root, "确认移除 2 个");
+  change("请勿移除");
+  const pending = confirm.click();
+  await tick();
+  view.calls[0]?.resolve(response('{"ok":0}'));
+  await pending;
+  assert(!view.calls.length && findButton(root, "确认移除 2 个") !== confirm && root.textContent.includes("重新核对"),
+    "editing an existing off-page note requires a new review even when the protection label does not change");
+}
+
+async function notesChangeBeforeDispatch() {
+  for (const step of ["single", "second", "unrelated"]) {
+    let next;
+    const view = openHygiene(createSharedBrowser(), {
+      setTimeout(fn, ms) { if (ms === 3000) next = fn; return fn; },
+      clearTimeout() {},
+    });
+    const root = view.document.body;
+    const addNote = (uid) => {
+      const t = "2026-10-06T05:00:00Z";
+      view.browser.storage.set(notesKey(OWNER), JSON.stringify({
+        schemaVersion: 1, ownerUid: OWNER,
+        notes: { [uid]: { note: "老同学", tags: [], createdAt: t, updatedAt: t } },
+      }));
+    };
+    if (step === "second") {
+      await selectAcrossPages(view);
+      await findButton(root, "移除所选粉丝").click();
+      const running = findButton(root, "确认移除 2 个").click();
+      await tick();
+      assert(view.calls[0].uid === "2001", "the first reviewed account is sent");
+      addNote("2051");
+      view.calls[0].resolve(response('{"ok":1}'));
+      await tick();
+      assert(next, "waiting for the next reviewed account");
+      next();
+      await tick();
+      assert(view.calls.length === 1, "a note added during the batch protects the next account");
+      await running;
+      assert(root.textContent.includes("友人档案已变化") && root.textContent.includes("未执行1"),
+        "a protection change stops the batch and reports the remaining count");
+    } else {
+      await showUnfollowed(view);
+      await findButton(view.cards()[0], "移除粉丝").click();
+      view.browser.beforeGrant = (name) => {
+        if (name !== "weibo-toolkit-follower-state-" + OWNER) return;
+        view.browser.beforeGrant = null;
+        addNote(step === "single" ? "2001" : "2002");
+      };
+      const running = findButton(view.cards()[0], "确认移除").click();
+      await tick();
+      assert(view.calls.length === (step === "single" ? 0 : 1), "only the reviewed profile can invalidate the removal");
+      view.calls[0]?.resolve(response('{"ok":0}'));
+      await running;
+      if (step === "single") assert(view.cards()[0].textContent.includes("老同学") &&
+        root.textContent.includes("友人档案已变化"), "single confirmation refreshes the changed profile before a new decision");
+    }
+    assert(!view.browser.storage.has("weiboToolkit.followerRemovalGuard.v1." + OWNER),
+      "a request stopped before dispatch does not leave an uncertain outcome");
+  }
+}
+
+async function restoredSnapshotsRequireFreshReview() {
+  const view = openHygiene();
+  const key = followerKey(OWNER);
+  await showUnfollowed(view);
+  const selected = view.checkbox(view.cards()[0]);
+  selected.checked = true;
+  await selected.dispatch("change");
+  await findButton(view.cards()[0], "写档案").click();
+  const state = JSON.parse(view.browser.storage.get(key));
+  state.latestSnapshot.records[0].screenName = "备份中的另一个名字";
+  view.browser.storage.set(key, JSON.stringify(state));
+  await findButton(view.document.body, "← 返回").click();
+  assert(view.count() === "已选择：0 / 200", "equal timestamps alone do not transfer a selection across snapshot replacement");
+}
+
+async function reservationRechecksOwnerAndSnapshot() {
+  for (const changed of ["owner", "snapshot"]) {
+    const view = openHygiene();
+    const root = view.document.body;
+    await selectAcrossPages(view);
+    await findButton(root, "移除所选粉丝").click();
+    view.browser.beforeGrant = () => {
+      view.browser.beforeGrant = null;
+      if (changed === "owner") view.account.uid = "1002";
+      else {
+        // A restored snapshot can carry the original capture time.
+        const key = followerKey(OWNER);
+        const state = JSON.parse(view.browser.storage.get(key));
+        state.latestSnapshot.records[0].ownerFollowing = true;
+        view.browser.storage.set(key, JSON.stringify(state));
+      }
+    };
+    const running = findButton(root, "确认移除 2 个").click();
+    await tick();
+    assert(!view.calls.length, changed + " changed after confirmation, before the first POST");
+    await running;
+    if (changed === "owner") assert(root.querySelector(".wfr-home"), "return to the new owner's home");
+    else assert(root.textContent.includes("请重新打开粉丝体检") && root.textContent.includes("未执行2"),
+      "both accounts are reported as unexecuted when the snapshot changes");
+  }
+}
+
+function registrationUsesDisplayedDay() {
+  class LocalDate extends Date {
+    local() { return new Date(this.getTime() + 8 * 3600000); }
+    getFullYear() { return this.local().getUTCFullYear(); }
+    getMonth() { return this.local().getUTCMonth(); }
+    getDate() { return this.local().getUTCDate(); }
+  }
+  const { followerCreatedDate, formatDate } = openTab(createSharedBrowser(), [
+    "followerCreatedDate", "formatDate",
+  ], { ownerUid: OWNER, context: { Date: LocalDate } }).product;
+  const createdAt = "2026-01-01T16:15:00.000Z";
+  assert(formatDate(createdAt) === "2026-01-02" && followerCreatedDate({ createdAt }) === formatDate(createdAt),
+    "registration filters use the same local calendar day as the card");
+}
+
+async function keyboardAfterBulkSelection() {
+  const view = openHygiene();
+  await showUnfollowed(view);
+  const root = view.document.body;
+  for (const [label, summary] of [
+    ["下一页", "第 2 / 2 页"],
+    ["上一页", "第 1 / 2 页"],
+    ["选择当前页", "已选择：50 / 200"],
+    ["按顺序选满", "已选择：60 / 200"],
+    ["清除选择", "已选择：0 / 200"],
+  ]) {
+    const button = findButton(root, label);
+    button.focus();
+    await button.click();
+    const active = view.document.activeElement;
+    assert(button.disabled && active.getAttribute("tabindex") === "-1" && active.textContent.includes(summary),
+      label + ": keyboard focus stays on the updated count when the action disables itself");
+  }
+}
+
+async function invalidThresholdSurvivesNavigation() {
+  const view = openHygiene();
+  const root = view.document.body;
+  await showUnfollowed(view);
+  const number = () => findAll(root, (node) => node.type === "number")[0];
+  number().value = "-1";
+  await number().dispatch("change");
+  await findButton(root, "移除记录").click();
+  await findButton(root, "← 返回").click();
+  assert(number().value === "-1" && !view.cards().length && root.textContent.includes("非负整数"),
+    "returning from the log cannot silently drop an invalid condition and broaden the list");
+  // A native number input containing only a minus sign reports an empty value.
+  const unfinished = number();
+  unfinished.value = "";
+  unfinished.validity = { badInput: true };
+  await unfinished.dispatch("input");
+  await findButton(root, "移除记录").click();
+  assert(view.document.activeElement === unfinished && !view.cards().length && root.textContent.includes("非负整数"),
+    "an unfinished native number must be corrected before leaving the filter form");
+}
+
+async function invalidThresholdAndUnsafePresetWrites() {
+  const view = openHygiene();
+  const root = view.document.body;
+  const key = "weiboToolkit.followerHygienePresets.v1." + OWNER;
+  await showUnfollowed(view);
+  const number = findAll(root, (node) => node.type === "number")[0];
+  const name = findAll(root, (node) => node.placeholder === "方案名称")[0];
+  const save = findButton(root, "保存当前条件");
+  name.value = "测试";
+  for (const value of ["-1", "0.5", "9007199254740992"]) {
+    number.value = value;
+    await number.dispatch("change");
+    await save.click();
+    assert(!view.cards().length && number.getAttribute("aria-invalid") === "true" &&
+      root.textContent.includes("非负整数") && !view.browser.storage.has(key),
+      "an invalid threshold cannot silently enlarge the match set or be saved");
+  }
+  number.value = "0";
+  await number.dispatch("change");
+  assert(view.cards().length === 50, "zero remains a valid upper bound");
+  await save.click();
+  const remove = findButton(root, "删除方案");
+  const original = view.browser.storage.get(key);
+  for (const control of [save, remove]) {
+    view.browser.beforeGrant = () => {
+      view.browser.beforeGrant = null;
+      view.account.uid = "1002";
+    };
+    const pending = control.click();
+    assert(save.disabled && remove.disabled, "both mutating actions wait for the same pending lock");
+    await pending;
+    assert(view.browser.storage.get(key) === original && root.textContent.includes("账号已变化"),
+      "owner is rechecked inside the preset lock");
+    view.account.uid = OWNER;
+  }
+  const newer = JSON.parse(original);
+  newer.presets[0].filters.statusesMax = 33;
+  const changed = JSON.stringify(newer);
+  view.browser.storage.set(key, changed);
+  await remove.click();
+  assert(view.browser.storage.get(key) === changed && root.textContent.includes("另一个标签页"),
+    "a newer version of the selected preset cannot be deleted by a stale view");
+  const bad = JSON.stringify({ schemaVersion: 1, presets: [{ name: "other", filters: { followersMax: -1 } }] });
+  view.browser.storage.set(key, bad);
+  await save.click();
+  assert(view.browser.storage.get(key) === bad && root.textContent.includes("方案无法读取"),
+    "saving another preset must not rewrite a corrupt threshold as no limit");
+  view.browser.storage.set(key, "{broken");
+  await save.click();
+  assert(view.browser.storage.get(key) === "{broken" && root.textContent.includes("方案无法读取"),
+    "corrupt storage is distinguished from an empty list before writing");
+}
+
+async function hiddenProtectionChangesRequireReview() {
+  const browser = createSharedBrowser();
+  seedFollowers(browser, OWNER);
+  const state = JSON.parse(browser.storage.get(followerKey(OWNER)));
+  state.latestSnapshot.records[0].ownerFollowing = null;
+  browser.storage.set(followerKey(OWNER), JSON.stringify(state));
+  const view = openHygiene(browser);
+  const root = view.document.body;
+  const unverified = findAll(root, (node) => node.tagName === "INPUT" && node.type === "checkbox" &&
+    node.parentNode.textContent.includes("未认证"))[0];
+  unverified.checked = true;
+  await unverified.dispatch("change");
+  await findButton(root, "按顺序选满").click();
+  const first = view.checkbox(view.cards()[0]);
+  assert(view.count() === "已选择：59 / 200" && !first.checked, "unknown follow status skips automatic selection");
+  first.checked = true;
+  await first.dispatch("change");
+  await findButton(root, "移除所选粉丝").click();
+  assert(findAll(root, (node) => node.tagName === "LI")[0].textContent.includes("关注状态未知"),
+    "manual selection keeps the unknown relationship visible in the preview");
+  browser.storage.set(notesKey(OWNER), "{broken");
+  const confirmation = findButton(root, "确认移除 60 个");
+  const pending = confirmation.click();
+  await tick();
+  const updated = findAll(root, (node) => node.classList.contains("wfr-removal-confirm"))[0];
+  assert(!view.calls.length && updated?.textContent.includes("友人档案现在无法读取"),
+    "a lost protection source requires a new preview even when there were no noted accounts");
+  await pending;
+}
+
+async function loggingAndBatchWait() {
+  const timers = new Map();
+  const view = openHygiene(createSharedBrowser(), {
+    setTimeout(callback, ms) { timers.set(callback, ms); return callback; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  await selectAcrossPages(view);
+  const root = view.document.body;
+  let releaseLog;
+  view.browser.beforeGrant = (name) => {
+    if (name.includes("follower-removal-log")) return new Promise((resolve) => { releaseLog = resolve; });
+  };
+  await findButton(root, "移除所选粉丝").click();
+  const running = findButton(root, "确认移除 2 个").click();
+  await tick();
+  view.calls[0].resolve(response('{"ok":1}'));
+  await tick();
+  const waiting = () => [...timers.values()].includes(3000);
+  assert(releaseLog && !waiting() && view.tab.product.shouldProtectPageUnload(),
+    "confirmed removals await the local log before advancing or releasing the unload guard");
+  const key = "weiboToolkit.followerRemovalLog.v1." + OWNER;
+  view.browser.storage.set(key, "{broken");
+  releaseLog();
+  await tick();
+  assert(waiting() && root.textContent.includes("等待下一次移除"), "the inter-request pause is announced as a wait");
+  await findButton(root, "停止后续操作").click();
+  await tick();
+  assert(!waiting() && !view.tab.product.shouldProtectPageUnload() && view.calls.length === 1,
+    "stopping during the pause cancels only the timer, without waiting or sending another request");
+  await running;
+  assert(root.textContent.includes("移除记录未能保存") && root.textContent.includes("成功1") &&
+    view.browser.storage.get(key) === "{broken", "log failure is reported separately from a confirmed removal");
 }
 
 async function heldBatchCanBeStopped() {
@@ -153,10 +733,14 @@ async function uncertainSingleInvalidatesBatch() {
   const remove = findButton(view.cards()[0], "移除粉丝");
   await remove.click();
   const cancel = findButton(view.cards()[0], "取消");
+  const cancelledConfirm = findButton(view.cards()[0], "确认移除");
   assert(view.document.activeElement === cancel, "single removal defaults to cancel");
   await cancel.click();
+  const detached = cancelledConfirm.click();
+  await tick();
   assert(view.document.activeElement === remove && !remove.disabled && view.calls.length === 0,
     "cancel returns to the original enabled button without a request");
+  await detached;
   await findButton(view.document.body, "移除所选粉丝").click();
   const oldConfirm = findButton(view.document.body, "确认移除 2 个");
   await findButton(view.cards()[0], "移除粉丝").click();
@@ -177,11 +761,13 @@ async function uncertainSingleInvalidatesBatch() {
     "the new plan includes only the remaining eligible selection");
 }
 
-async function uncertainRemovalSurvivesChildViews() {
+async function uncertainRemovalFollowsSnapshot() {
+  class RemovalClock extends Date {
+    static now() { return Date.parse("2026-10-06T12:00:00.000Z"); }
+  }
   for (const mode of ["single", "batch"]) {
-    const view = openHygiene();
-    view.filter.checked = true;
-    await view.filter.dispatch("change");
+    const view = openHygiene(createSharedBrowser(), { Date: RemovalClock });
+    await showUnfollowed(view);
     let running;
     if (mode === "single") {
       await findButton(view.cards()[0], "移除粉丝").click();
@@ -216,11 +802,116 @@ async function uncertainRemovalSurvivesChildViews() {
     await findButton(view.document.body, "按顺序选满").click();
     assert(!view.state().selectedUids.has("2001"), "bulk selection still skips the quarantined account");
     assert(view.calls.length === 1, "child-view navigation never retries the removal");
+
+    view.tab.product.closePanel();
+    view.tab.product.showFollowerHygiene();
+    await showUnfollowed(view);
+    assert(!view.checkbox(card()) && card().textContent.includes("结果待确认"),
+      mode + ": closing the entire panel does not release an unknown result");
+    const reopened = openHygiene(view.browser);
+    await showUnfollowed(reopened);
+    await findButton(reopened.document.body, "按顺序选满").click();
+    assert(!reopened.checkbox(reopened.cards()[0]) && reopened.count() === "已选择：59 / 200",
+      "a fresh page reading the same snapshot must also skip the uncertain account");
+    assert(!view.browser.storage.has("weiboToolkit.followerRemovalPending.v1." + OWNER) &&
+      !view.browser.storage.has("weiboToolkit.followerRemovalLog.v1." + OWNER),
+      "an uncertain outcome is never recorded as a confirmed removal");
+    await findButton(reopened.cards()[1], "写档案").click();
+    const state = JSON.parse(view.browser.storage.get(followerKey(OWNER)));
+    const original = state.latestSnapshot.capturedAt;
+    state.latestSnapshot.capturedAt = "2026-10-05T00:00:00.000Z";
+    view.browser.storage.set(followerKey(OWNER), JSON.stringify(state));
+    const older = openHygiene(view.browser, { Date: RemovalClock });
+    await showUnfollowed(older);
+    assert(!older.checkbox(older.cards()[0]), "restoring an older snapshot cannot release an uncertain request");
+    await findButton(older.cards()[1], "移除粉丝").click();
+    const rejected = findButton(older.cards()[1], "确认移除").click();
+    await tick();
+    older.calls[0].resolve(response('{"ok":0}'));
+    await rejected;
+    state.latestSnapshot.capturedAt = original;
+    view.browser.storage.set(followerKey(OWNER), JSON.stringify(state));
+    const back = openHygiene(view.browser);
+    await showUnfollowed(back);
+    assert(!back.checkbox(back.cards()[0]), "a request on the older snapshot preserves the newer quarantine");
+    state.latestSnapshot.capturedAt = "2026-10-06T08:00:00.000Z";
+    view.browser.storage.set(followerKey(OWNER), JSON.stringify(state));
+    const intermediate = openHygiene(view.browser);
+    await showUnfollowed(intermediate);
+    assert(!intermediate.checkbox(intermediate.cards()[0]),
+      "a backup newer than the original snapshot but older than the POST cannot resolve the request");
+    state.latestSnapshot.capturedAt = "2026-10-07T00:00:00.000Z";
+    view.browser.storage.set(followerKey(OWNER), JSON.stringify(state));
+    await findButton(reopened.document.body, "← 返回").click();
+    assert(reopened.checkbox(reopened.cards()[0]) && reopened.count() === "已选择：0 / 200",
+      "a different snapshot releases old uncertainty and requires a new selection");
   }
 }
 
+async function composingFilterKeepsSelection() {
+  const jobs = new Map();
+  const view = openHygiene(createSharedBrowser(), {
+    setTimeout(fn, ms) { jobs.set(fn, ms); return fn; },
+    clearTimeout(fn) { jobs.delete(fn); },
+  });
+  await selectAcrossPages(view);
+  const query = findAll(view.document.body, (n) => n.tagName === "INPUT" && n.type === "search")[0];
+  function runFilters() {
+    for (const [fn, ms] of jobs) if (ms === 160) { jobs.delete(fn); fn(); }
+  }
+  await query.dispatch("compositionstart");
+  query.value = "fensi";
+  await query.dispatch("input", { isComposing: true });
+  runFilters();
+  assert(view.count() === "已选择：2 / 200", "a pause during composition does not clear the selection");
+  query.value = "粉丝2001";
+  await query.dispatch("compositionend");
+  runFilters();
+  assert(view.count() === "已选择：0 / 200" && view.cards().length === 1,
+    "the committed filter is applied normally");
+  query.value = "粉丝2002";
+  await query.dispatch("input");
+  await query.dispatch("compositionstart");
+  await query.dispatch("compositionend");
+  runFilters();
+  assert(view.cards().length === 1 && view.cards()[0].textContent.includes("粉丝2002"),
+    "cancelling IME composition still applies an earlier committed input waiting for its debounce");
+}
+
+async function selectionTracksNoteFilters() {
+  const view = openHygiene();
+  const root = view.document.body;
+  const mode = findAll(root, (node) => node.tagName === "SELECT" && node.textContent.includes("仅看无档案"))[0];
+  mode.value = "WITHOUT_NOTE";
+  await mode.dispatch("change");
+  for (const card of view.cards().slice(0, 2)) {
+    const input = view.checkbox(card);
+    input.checked = true;
+    await input.dispatch("change");
+  }
+  const time = "2026-10-06T01:00:00.000Z";
+  const note = { note: "有档案", tags: [], createdAt: time, updatedAt: time };
+  const setNotes = (notes) => view.browser.storage.set(notesKey(OWNER), JSON.stringify({
+    schemaVersion: 1, ownerUid: OWNER, notes,
+  }));
+  setNotes({ 2001: note });
+  await findButton(root, "下一页").click();
+  assert(view.count() === "已选择：1 / 200", "paging drops only selections that no longer match");
+  await findButton(root, "移除所选粉丝").click();
+  assert(root.querySelector(".wfr-confirm-list").textContent === "粉丝2002",
+    "the count and the cross-page confirmation describe the same accounts");
+  setNotes({ 2001: note, 2002: note });
+  const attempted = findButton(root, "确认移除 1 个").click();
+  await tick();
+  assert(view.calls.length === 0, "the last click must not send a stale plan");
+  await attempted;
+  assert(!root.querySelector(".wfr-confirm-list") && view.count() === "已选择：0 / 200" &&
+    findButton(root, "移除所选粉丝").disabled,
+    "an account that stopped matching before the last click cannot remain selected");
+}
+
 async function finalConfirmationRechecksState() {
-  for (const changed of ["selection", "eligibility"]) {
+  for (const changed of ["selection", "eligibility", "confirmed elsewhere", "unknown elsewhere"]) {
     const view = openHygiene();
     await selectAcrossPages(view);
     await findButton(view.document.body, "移除所选粉丝").click();
@@ -228,12 +919,24 @@ async function finalConfirmationRechecksState() {
     // Bypass the normal UI invalidation deliberately: the final guard must also
     // protect a still-attached confirmation if its captured plan became stale.
     if (changed === "selection") view.state().selectedUids.delete("2051");
-    else view.state().uncertainRemovalUids.add("2051");
+    else if (changed === "eligibility") view.state().uncertainRemovalUids.add("2051");
+    else {
+      const other = openHygiene(view.browser);
+      await showUnfollowed(other);
+      await findButton(other.document.body, "下一页").click();
+      await findButton(other.cards()[0], "移除粉丝").click();
+      const running = findButton(other.cards()[0], "确认移除").click();
+      await tick();
+      assert(other.calls[0].uid === "2051", "the other tab targets the second selected UID");
+      other.calls[0].resolve(response(changed === "confirmed elsewhere" ? '{"ok":1}' : "unknown"));
+      await running;
+    }
     const attempted = confirm.click();
     await tick();
     assert(view.calls.length === 0, `${changed} changes must be rechecked before any POST`);
     await attempted;
     assert(!view.document.body.contains(confirm), "a stale plan is replaced by another preview");
+    assert(view.count() === "已选择：1 / 200", "the toolbar agrees with the refreshed plan");
     findButton(view.document.body, "确认移除 1 个");
     const current = findAll(view.document.body, (node) => node.classList.contains("wfr-confirm-list"))[0];
     assert(current.textContent.includes("粉丝2001") && !current.textContent.includes("粉丝2051"),
@@ -496,13 +1199,34 @@ async function newHygieneFiltersNotePreviewAndPresetCompat() {
 
 (async () => {
   sortPutsUnknownValuesLast();
+  await hygieneReturnsStayWithOwner();
+  await removalRequiresCurrentSession();
+  await singleRemovalHoldsPanel();
+  await removalRequiresExclusiveReservation();
+  await unreadableRemovalConfirmations();
+  await batchSummaryAfterStorageFailure();
+  await confirmedRemovalFollowsReviewedSnapshot();
+  await stopWhileReservingSendsNothing();
+  await removalAndSnapshotChangesAreExclusive();
+  await reservationRechecksOwnerAndSnapshot();
+  await notesChangeBeforeDispatch();
+  await editedNoteInvalidatesBatchPreview();
+  await restoredSnapshotsRequireFreshReview();
+  await composingFilterKeepsSelection();
+  await selectionTracksNoteFilters();
   await bulkSelectionSkipsProtectedAccounts();
   await nextBatchNeedsNoNewSnapshot();
   await fillSelectsInResultOrder();
   await presetsAreSavedAndNormalised();
+  registrationUsesDisplayedDay();
+  await invalidThresholdSurvivesNavigation();
+  await keyboardAfterBulkSelection();
+  await invalidThresholdAndUnsafePresetWrites();
+  await hiddenProtectionChangesRequireReview();
+  await loggingAndBatchWait();
   await heldBatchCanBeStopped();
   await uncertainSingleInvalidatesBatch();
-  await uncertainRemovalSurvivesChildViews();
+  await uncertainRemovalFollowsSnapshot();
   await finalConfirmationRechecksState();
   await newHygieneFiltersNotePreviewAndPresetCompat();
   console.log("follower removal UI safety invariants passed");

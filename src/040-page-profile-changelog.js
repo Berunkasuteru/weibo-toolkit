@@ -1,4 +1,5 @@
   let pageFeedReconcileHandle = null;
+  let pageFeedIntentOnly = false;
   let pageFeedReconcileUsesAnimationFrame = false;
   const PAGE_FEED_ROOT_DISCOVERY_DELAY_MS = 250;
   const PAGE_FEED_ROOT_DISCOVERY_MAX_ATTEMPTS = 20;
@@ -22,6 +23,7 @@
   let autoExpandPointerY = 0;
   let autoExpandViewportIntentTimer = null;
   let autoExpandDominantCandidate = null;
+  let autoExpandViewportHasCandidate = false;
   let autoExpandViewportIntentGeneration = 0;
   let autoExpandGeometryFrameHandle = null;
   let autoExpandGeometryCandidate = null;
@@ -192,7 +194,8 @@
     if (typeof location === "undefined") return false;
     return (
       location.origin === WEIBO_MAIN_ORIGIN &&
-      location.pathname === "/"
+      location.pathname === "/" &&
+      !location.search && !location.hash
     );
   }
 
@@ -398,24 +401,26 @@
     return null;
   }
 
-  function normalizedComponentText(node) {
-    const ownText = normalizeLatestRecommendedBadgeText(node?.textContent);
-    if (ownText !== "") return ownText;
-    const leafTexts = [];
-    walkElementSubtree(node, (descendant) => {
-      if (descendant !== node && elementChildren(descendant).length === 0) {
-        const text = normalizeLatestRecommendedBadgeText(
-          descendant.textContent
-        );
-        if (text !== "") leafTexts.push(text);
-      }
-    });
-    return normalizeLatestRecommendedBadgeText(leafTexts.join(" "));
+  function promotionNodeHidden(node) {
+    return node.hidden === true || node.getAttribute?.("aria-hidden") === "true";
+  }
+
+  // textContent includes hidden descendants, even on an otherwise visible button.
+  function visibleComponentText(node) {
+    if (promotionNodeHidden(node)) return "";
+    if (!node.children?.length) return node.textContent || "";
+    let text = "";
+    for (const child of node.childNodes || node.children) {
+      if (child.nodeType === 3) text += child.textContent;
+      if (child.nodeType === 1) text += visibleComponentText(child);
+    }
+    return text;
   }
 
   function pageFeedTagComponents(header) {
     const components = [];
     walkElementSubtree(header, (node) => {
+      if (promotionNodeHidden(node)) return false;
       if (
         node !== header &&
         elementClassTokens(node).some((token) =>
@@ -438,8 +443,11 @@
   function classifyLatestRecommendedCard(card, strongMode = false) {
     const header = resolvePageFeedPromotionHeader(card);
     if (!header) return false;
+    for (let parent = header.parentElement; parent && parent !== card; parent = parent.parentElement) {
+      if (promotionNodeHidden(parent)) return false;
+    }
     const tagMatch = pageFeedTagComponents(header).some((component) => {
-      const componentText = normalizedComponentText(component);
+      const componentText = normalizeLatestRecommendedBadgeText(visibleComponentText(component));
       const preciseMatch = componentText === "荐读";
       if (preciseMatch || !strongMode) return preciseMatch;
       return STRONG_FEED_PROMOTION_TAG_TEXTS.some((token) =>
@@ -450,21 +458,10 @@
     let hasFollowControl = false;
     let hasNegativeFeedbackSemantic = false;
     walkElementSubtree(header, (node) => {
-      if (
-        node.hidden === true ||
-        node.getAttribute?.("aria-hidden") === "true"
-      ) {
-        return;
-      }
-      const text = normalizeLatestRecommendedBadgeText(node.textContent);
-      const role = node.getAttribute?.("role");
-      if (
-        (node.tagName === "A" ||
-          node.tagName === "BUTTON" ||
-          role === "button") &&
-        (text === "关注" || text === "+关注")
-      ) {
-        hasFollowControl = true;
+      if (promotionNodeHidden(node)) return false;
+      if (node.tagName === "A" || node.tagName === "BUTTON" || node.getAttribute?.("role") === "button") {
+        const text = normalizeLatestRecommendedBadgeText(visibleComponentText(node));
+        if (text === "关注" || text === "+关注") hasFollowControl = true;
       }
       const title = normalizeLatestRecommendedBadgeText(
         node.getAttribute?.("title")
@@ -510,7 +507,7 @@
   function walkElementSubtree(node, callback) {
     const element = node && node.nodeType === 1 ? node : node?.parentElement;
     if (!element) return;
-    callback(element);
+    if (callback(element) === false) return;
     for (const child of elementChildren(element)) {
       walkElementSubtree(child, callback);
     }
@@ -625,9 +622,13 @@
   }
 
   function validateLongPostExpandControl(control) {
+    return autoExpandIsActiveForRoute() ? inspectLongPostControl(control) : null;
+  }
+
+  // Loops that have just checked the current route need not walk a custom
+  // profile header again for every control. Actual clicks still revalidate.
+  function inspectLongPostControl(control) {
     if (
-      !pageCleanupPreferences.autoExpandLongPosts ||
-      !isAutoExpandLongPostRoute() ||
       !latestRecommendedRoot ||
       !control ||
       control.nodeType !== 1 ||
@@ -816,7 +817,7 @@
         (visibleTop + visibleBottom) / 2 - viewportHeight / 2
       );
       for (const control of card.querySelectorAll(".expand")) {
-        const validated = validateLongPostExpandControl(control);
+        const validated = inspectLongPostControl(control);
         if (
           validated &&
           longPostClickedControlStates.get(control) !== validated.identity &&
@@ -982,6 +983,7 @@
 
   function reconcileAutoExpandViewportIntent() {
     const candidate = dominantAutoExpandCandidate();
+    autoExpandViewportHasCandidate = candidate !== null;
     if (!candidate) {
       cancelAutoExpandGeometryConfirmation();
       clearAutoExpandViewportIntent();
@@ -1085,9 +1087,10 @@
     autoExpandPointerY = event.clientY;
     if (
       autoExpandScrollIsIdle &&
+      autoExpandViewportHasCandidate &&
       autoExpandExpandedEpoch !== autoExpandScrollEpoch
     ) {
-      schedulePageFeedReconcile();
+      schedulePageFeedReconcile(true);
     }
   }
 
@@ -1106,6 +1109,7 @@
       );
     }
     autoExpandPointerTarget = null;
+    autoExpandViewportHasCandidate = false;
     autoExpandPointerKnown = false;
     autoExpandPointerX = 0;
     autoExpandPointerY = 0;
@@ -1167,7 +1171,7 @@
       return;
     }
     for (const control of card.querySelectorAll(".expand")) {
-      const validated = validateLongPostExpandControl(control);
+      const validated = inspectLongPostControl(control);
       if (!validated) continue;
       if (longPostClickedControlStates.get(control) === validated.identity) {
         if (longPostIntersectionObserver) {
@@ -1187,7 +1191,7 @@
   function pruneLongPostControls() {
     if (!longPostIntersectionObserver) return;
     for (const control of [...longPostObservedControls]) {
-      if (validateLongPostExpandControl(control)) continue;
+      if (inspectLongPostControl(control)) continue;
       longPostIntersectionObserver.unobserve(control);
       longPostObservedControls.delete(control);
     }
@@ -1283,12 +1287,19 @@
     }
   }
 
-  function schedulePageFeedReconcile() {
-    if (pageFeedReconcileHandle !== null) return false;
+  // Pointer movement can change reading intent, but cannot change promotions
+  // or note entries. A DOM mutation in the same frame still needs a full pass.
+  function schedulePageFeedReconcile(intentOnly = false) {
+    if (pageFeedReconcileHandle !== null) {
+      if (!intentOnly) pageFeedIntentOnly = false;
+      return false;
+    }
+    pageFeedIntentOnly = intentOnly;
     const callback = () => {
       pageFeedReconcileHandle = null;
       pageFeedReconcileUsesAnimationFrame = false;
-      reconcileCurrentPageFeed();
+      if (pageFeedIntentOnly) reconcileAutoExpandViewportIntent();
+      else reconcileCurrentPageFeed();
     };
     if (typeof requestAnimationFrame === "function") {
       pageFeedReconcileUsesAnimationFrame = true;
@@ -1299,8 +1310,60 @@
     return true;
   }
 
-  function processLatestRecommendedMutations() {
-    schedulePageFeedReconcile();
+  // A subtree observer cannot see its own removal. Watch direct children
+  // along the path to the page, never the whole document subtree.
+  function observePageAncestors(observer, root) {
+    for (let parent = root.parentElement; parent; parent = parent.parentElement) {
+      observer.observe(parent, { childList: true });
+      if (parent === document.body) break;
+    }
+  }
+
+  function observePageRegion(root, options, onMutation) {
+    const observer = new MutationObserver((changes) => {
+      // Vue can move an existing region to a different parent. Its identity
+      // stays the same, but its next replacement will occur on a new path.
+      if (root.isConnected !== false && changes.some((change) =>
+        !root.contains(change.target) && Array.from(change.removedNodes || []).some((node) => node.contains(root))
+      )) {
+        observer.disconnect();
+        watch();
+      }
+      onMutation(changes);
+    });
+    function watch() {
+      if (root !== document.body) observePageAncestors(observer, root);
+      observer.observe(root, options);
+    }
+    watch();
+    return observer;
+  }
+
+  // After the short discovery window, listen only for structural changes
+  // to the main column and its ancestors. Do not poll or watch the body subtree.
+  function observePageLayout(ready, resume) {
+    const layout = () => document.querySelector("main") || document.querySelector(".homeWrap") ||
+      document.getElementById("app") || document.body;
+    const host = layout();
+    return observePageRegion(host, { childList: true }, () => {
+      if (ready() || layout() !== host) resume();
+    });
+  }
+
+  function observeFeedDiscovery(host, onMutation) {
+    return observePageRegion(host, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ["id", "class"],
+    }, onMutation);
+  }
+
+  function processLatestRecommendedMutations(mutations) {
+    if (findLatestFeedRoot() !== latestRecommendedRoot) {
+      installLatestFeedRecommendationFilter();
+      return;
+    }
+    if (!mutations.length || mutations.some((m) => latestRecommendedRoot?.contains(m.target))) {
+      schedulePageFeedReconcile();
+    }
   }
 
   function clearLatestRecommendedMarkers(root) {
@@ -1334,8 +1397,14 @@
     return document.querySelector(".homeWrap");
   }
 
+  function awaitingCustomProfileHeader() {
+    return pageCleanupPreferences.autoExpandLongPosts &&
+      location.origin === WEIBO_MAIN_ORIGIN && couldBeCustomProfilePathname(location.pathname) &&
+      resolveProfileRouteTargetUid() === null;
+  }
+
   function currentPageFeedDiscoveryRouteKey() {
-    return pageFeedFeaturesAreActiveForRoute() &&
+    return (pageFeedFeaturesAreActiveForRoute() || awaitingCustomProfileHeader()) &&
       typeof location?.href === "string"
       ? location.href
       : null;
@@ -1352,7 +1421,7 @@
 
   function schedulePageFeedRootDiscovery() {
     const routeKey = currentPageFeedDiscoveryRouteKey();
-    if (routeKey === null || findLatestFeedRoot()) {
+    if (routeKey === null || (findLatestFeedRoot() && !awaitingCustomProfileHeader())) {
       cancelPageFeedRootDiscovery();
       return false;
     }
@@ -1371,14 +1440,11 @@
     pageFeedRootDiscoveryRouteKey = routeKey;
     pageFeedRootDiscoveryTimer = setTimeout(() => {
       pageFeedRootDiscoveryTimer = null;
-      if (
-        currentPageFeedDiscoveryRouteKey() !== routeKey ||
-        !pageFeedFeaturesAreActiveForRoute()
-      ) {
+      if (currentPageFeedDiscoveryRouteKey() !== routeKey) {
         cancelPageFeedRootDiscovery();
         return;
       }
-      if (findLatestFeedRoot() || findPageFeedDiscoveryHost()) {
+      if (pageFeedFeaturesAreActiveForRoute() && (findLatestFeedRoot() || findPageFeedDiscoveryHost())) {
         pageFeedRootDiscoveryAttempts = 0;
         pageFeedRootDiscoveryRouteKey = null;
         installLatestFeedRecommendationFilter();
@@ -1390,6 +1456,15 @@
         PAGE_FEED_ROOT_DISCOVERY_MAX_ATTEMPTS
       ) {
         cancelPageFeedRootDiscovery();
+        if (pageFeedFeaturesAreActiveForRoute() && typeof MutationObserver === "function") {
+          latestRecommendedDiscoveryObserver = observePageLayout(
+            () => findLatestFeedRoot() || findPageFeedDiscoveryHost(),
+            () => {
+              disconnectLatestRecommendedDiscoveryObserver();
+              installLatestFeedRecommendationFilter();
+            }
+          );
+        }
         return;
       }
       schedulePageFeedRootDiscovery();
@@ -1431,6 +1506,7 @@
   function installLatestFeedRecommendationFilter() {
     if (!pageFeedFeaturesAreActiveForRoute()) {
       teardownLatestFeedRecommendationFilter();
+      if (awaitingCustomProfileHeader()) schedulePageFeedRootDiscovery();
       return false;
     }
     const root = findLatestFeedRoot();
@@ -1443,7 +1519,7 @@
         latestRecommendedRoot = null;
       }
       teardownLongPostAutoExpand();
-      clearFeedFriendNoteEntries();
+      teardownFeedFriendNotes();
       const discoveryHost = findPageFeedDiscoveryHost();
       if (
         latestRecommendedDiscoveryObserver &&
@@ -1459,16 +1535,14 @@
       ) {
         cancelPageFeedRootDiscovery();
         latestRecommendedDiscoveryHost = discoveryHost;
-        latestRecommendedDiscoveryObserver = new MutationObserver(() => {
+        latestRecommendedDiscoveryObserver = observeFeedDiscovery(discoveryHost, () => {
           if (!pageFeedFeaturesAreActiveForRoute()) {
             teardownLatestFeedRecommendationFilter();
             return;
           }
-          if (findLatestFeedRoot()) installLatestFeedRecommendationFilter();
-        });
-        latestRecommendedDiscoveryObserver.observe(discoveryHost, {
-          childList: true,
-          subtree: true,
+          if (findLatestFeedRoot() || findPageFeedDiscoveryHost() !== discoveryHost) {
+            installLatestFeedRecommendationFilter();
+          }
         });
       } else if (!latestRecommendedDiscoveryObserver) {
         schedulePageFeedRootDiscovery();
@@ -1487,18 +1561,15 @@
     teardownLongPostAutoExpand();
     clearLatestRecommendedMarkers(latestRecommendedRoot);
     latestRecommendedRoot = root;
-    latestRecommendedObserver = new MutationObserver(
-      processLatestRecommendedMutations
-    );
-    latestRecommendedObserver.observe(root, {
+    latestRecommendedObserver = observePageRegion(root, {
       childList: true,
       subtree: true,
       characterData: true,
       attributes: true,
       // href: a recycled card can be given another post's links before any of
       // its other observed attributes change.
-      attributeFilter: ["data-index", "data-active", "class", "href"],
-    });
+      attributeFilter: ["id", "data-index", "data-active", "class", "href", "hidden", "aria-hidden"],
+    }, processLatestRecommendedMutations);
     reconcileCurrentPageFeed();
     return true;
   }
@@ -1524,6 +1595,24 @@
     }
   }
 
+  // A custom URL has no UID of its own. Inspect and watch only the native
+  // header sections before the tab strip, never the feed or our own panels.
+  function profileHeaderSections(point) {
+    const sections = [];
+    let cursor = point.before;
+    while (cursor && cursor !== point.main) {
+      const parent = cursor.parentElement || cursor.parentNode;
+      if (!parent) break;
+      for (const sibling of elementChildren(parent)) {
+        if (sibling === cursor) break;
+        if (!inProfileContent(sibling) && sibling.id !== PROFILE_EXTRAS_ID &&
+            sibling.id !== PROFILE_FRIEND_NOTES_ID) sections.push(sibling);
+      }
+      cursor = parent;
+    }
+    return sections;
+  }
+
   function resolveProfileTargetUidFromDom() {
     if (
       typeof location === "undefined" ||
@@ -1535,32 +1624,14 @@
     const point = findProfileExtrasInsertionPoint();
     if (!point) return null;
     const uids = new Set();
-    let cursor = point.before;
-    while (cursor && cursor !== point.main) {
-      const parent = cursor.parentElement || cursor.parentNode;
-      if (!parent) break;
-      for (const sibling of elementChildren(parent)) {
-        if (sibling === cursor) break;
-        if (
-          hasClass(sibling, "wfr-root") ||
-          sibling.id === PROFILE_EXTRAS_ID ||
-          sibling.id === PROFILE_FRIEND_NOTES_ID
-        ) {
-          continue;
-        }
-        const anchors = [];
-        if (sibling.tagName === "A") anchors.push(sibling);
-        if (typeof sibling.querySelectorAll === "function") {
-          anchors.push(...sibling.querySelectorAll("a"));
-        }
-        for (const anchor of anchors) {
-          const uid = extractProfileHeaderAnchorUid(anchor);
-          if (uid === null) continue;
-          uids.add(uid);
-          if (uids.size > 1) return null;
-        }
+    for (const section of profileHeaderSections(point)) {
+      const anchors = section.tagName === "A" ? [section] : section.querySelectorAll("a");
+      for (const anchor of anchors) {
+        const uid = extractProfileHeaderAnchorUid(anchor);
+        if (uid === null) continue;
+        uids.add(uid);
+        if (uids.size > 1) return null;
       }
-      cursor = parent;
     }
     return uids.size === 1 ? [...uids][0] : null;
   }
@@ -1954,8 +2025,13 @@
     return typeof value === "string" ? value.replace(/\s+/g, "").trim() : "";
   }
 
+  function inProfileContent(node) {
+    return node.tagName === "ARTICLE" || node.id === "scroller" ||
+      hasClass(node, "wbpro-scroller-item") || hasClass(node, "wfr-root");
+  }
+
   function collectProfileTabLabels(root, labels) {
-    if (!root || root.nodeType !== 1) return;
+    if (!root || root.nodeType !== 1 || inProfileContent(root)) return;
     const children = elementChildren(root);
     if (children.length === 0) {
       const text = normalizeProfileTabText(root.textContent);
@@ -1970,27 +2046,22 @@
     const main = document.querySelector("main");
     if (!main) return null;
     const stack = [main];
-    const weiboLabels = [];
     while (stack.length > 0) {
       const node = stack.pop();
+      if (inProfileContent(node)) continue;
       const children = elementChildren(node);
-      if (
-        children.length === 0 &&
-        normalizeProfileTabText(node.textContent) === "微博"
-      ) {
-        weiboLabels.push(node);
+      if (children.length) {
+        for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
+        continue;
       }
-      stack.push(...children);
-    }
-    for (const label of weiboLabels) {
-      let candidate = label.parentElement;
-      for (let depth = 0; candidate && depth < 7; depth += 1) {
+      if (normalizeProfileTabText(node.textContent) !== "微博") continue;
+      let candidate = node.parentElement;
+      for (let depth = 0; candidate && candidate !== main && depth < 7; depth += 1) {
         const labels = new Set();
         collectProfileTabLabels(candidate, labels);
         if (labels.has("微博") && labels.size >= 3 && candidate.parentElement) {
           return { main, host: candidate.parentElement, before: candidate };
         }
-        if (candidate === main) break;
         candidate = candidate.parentElement;
       }
     }
@@ -2068,7 +2139,7 @@
     }
   }
 
-  function collectFocusableControls(root) {
+  function collectFocusableControls(root, active = null) {
     const focusables = [];
     if (!root) return focusables;
     const visit = (parent) => {
@@ -2095,8 +2166,7 @@
             ));
         if (
           !child.disabled &&
-          tabIndexAttr !== "-1" &&
-          (inherentlyFocusable || tabIndexAttr === "0") &&
+          (child === active || (tabIndexAttr !== "-1" && (inherentlyFocusable || tabIndexAttr === "0"))) &&
           (typeof child.getClientRects !== "function" ||
             child.getClientRects().length > 0)
         ) {
@@ -2111,28 +2181,15 @@
 
   function trapDialogTabKey(event, root) {
     if (!event || event.key !== "Tab" || !root) return;
-    const focusable = collectFocusableControls(root);
-    if (focusable.length === 0) {
-      if (typeof event.preventDefault === "function") event.preventDefault();
-      return;
-    }
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
+    // A programmatically focused result (tabindex=-1) is a starting point
+    // in document order. Only wrap at the edges or after focus was lost.
     const active = document.activeElement;
-    if (event.shiftKey && (active === first || !focusable.includes(active))) {
-      if (typeof event.preventDefault === "function") event.preventDefault();
-      if (typeof last.focus === "function") last.focus();
-    } else if (
-      !event.shiftKey &&
-      (active === last ||
-        !active ||
-        !root.contains(active) ||
-        (typeof active.getAttribute === "function" &&
-          active.getAttribute("tabindex") === "-1"))
-    ) {
-      if (typeof event.preventDefault === "function") event.preventDefault();
-      if (typeof first.focus === "function") first.focus();
-    }
+    const controls = collectFocusableControls(root, active);
+    const index = controls.indexOf(active);
+    if (index >= 0 && (event.shiftKey ? index > 0 : index < controls.length - 1)) return;
+    event.preventDefault();
+    const target = event.shiftKey ? controls[controls.length - 1] : controls[0];
+    if (target) target.focus();
   }
 
   function openProfileNicknamePopover(trigger, names) {
@@ -2174,9 +2231,11 @@
       closeProfileNicknamePopover();
     };
     const onKeydown = (event) => {
-      if (panelRoot !== null || !event || event.defaultPrevented) return;
-      if (event.key === "Escape") {
-        if (typeof event.preventDefault === "function") event.preventDefault();
+      if (panelRoot !== null || !event || event.defaultPrevented ||
+          !popover.contains(document.activeElement) || isFriendNoteImeKeyEvent(event)) return;
+      if (event.key === "Escape" && !isTextEntryElement(event.target)) {
+        event.preventDefault();
+        event.stopPropagation?.();
         closeProfileNicknamePopover(true);
         return;
       }
@@ -2292,8 +2351,6 @@
   function disconnectProfileExtrasObserver() {
     if (profileExtrasObserver) profileExtrasObserver.disconnect();
     profileExtrasObserver = null;
-    profileExtrasObservedMain = null;
-    profileExtrasObservedHost = null;
   }
 
   function cancelProfileExtrasDiscovery() {
@@ -2320,22 +2377,15 @@
     }, 0);
   }
 
-  function observeProfileExtrasHost(point) {
-    if (
-      profileExtrasObserver &&
-      profileExtrasObservedMain === point.main &&
-      profileExtrasObservedHost === point.host
-    ) {
-      return;
+  function observeProfileHost(observer, point) {
+    observer.disconnect();
+    observePageAncestors(observer, point.host);
+    observer.observe(point.host, { childList: true });
+    if (couldBeCustomProfilePathname(location.pathname)) {
+      for (const section of profileHeaderSections(point)) {
+        observer.observe(section, { childList: true, subtree: true, attributes: true, attributeFilter: ["href"] });
+      }
     }
-    disconnectProfileExtrasObserver();
-    profileExtrasObserver = new MutationObserver(scheduleProfileExtrasEnsure);
-    profileExtrasObserver.observe(point.main, { childList: true });
-    if (point.host !== point.main) {
-      profileExtrasObserver.observe(point.host, { childList: true });
-    }
-    profileExtrasObservedMain = point.main;
-    profileExtrasObservedHost = point.host;
   }
 
   function scheduleProfileExtrasDiscovery() {
@@ -2350,6 +2400,22 @@
       profileExtrasDiscoveryCount += 1;
       ensureProfileExtras();
     }, 250);
+  }
+
+  function refreshActiveProfile(ownerUid, restoredVisits) {
+    const context = activeProfileContext;
+    if (!context || context.ownerUid !== ownerUid || !isCurrentOwner(ownerUid) ||
+        resolveProfileRouteTargetUid() !== context.targetUid) return;
+    context.facts = loadProfileLocalFacts(ownerUid, context.targetUid);
+    if (restoredVisits !== undefined) {
+      const visit = restoredVisits?.[context.targetUid];
+      context.visit = visit
+        ? { ok: true, count: visit.count, previousVisitedAt: visit.lastVisitedAt }
+        : { ok: false };
+    }
+    // Keep the route context: rebuilding it would record a second visit.
+    removeProfileExtrasNode();
+    ensureProfileExtras();
   }
 
   function ensureProfileExtras() {
@@ -2370,11 +2436,9 @@
     if (!owner.ok || targetUid === null || targetUid === owner.uid) {
       if (
         owner.ok &&
-        targetUid === null &&
         typeof location !== "undefined" &&
         location.origin === WEIBO_MAIN_ORIGIN &&
-        couldBeCustomProfilePathname(location.pathname) &&
-        !findProfileExtrasInsertionPoint()
+        couldBeCustomProfilePathname(location.pathname)
       ) {
         removeProfileExtrasNode();
         disconnectProfileExtrasObserver();
@@ -2453,7 +2517,8 @@
       root = renderProfileExtras(activeProfileContext);
       point.host.insertBefore(root, point.before);
     }
-    observeProfileExtrasHost(point);
+    profileExtrasObserver ||= new MutationObserver(scheduleProfileExtrasEnsure);
+    observeProfileHost(profileExtrasObserver, point);
     return true;
   }
 

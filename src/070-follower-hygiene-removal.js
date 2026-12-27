@@ -159,7 +159,7 @@
     if (typeof record.createdAt !== "string") return null;
     const timestamp = Date.parse(record.createdAt);
     if (!Number.isFinite(timestamp)) return null;
-    return new Date(timestamp).toISOString().slice(0, 10);
+    return formatDate(timestamp);
   }
 
   function getHygieneMatchReasons(record, filters, notesByUid = null) {
@@ -396,7 +396,17 @@
     return { ok: true, xsrfToken, clientVersion, serverVersion };
   }
 
-  async function removeSingleFollower(uid, expectedOwnerUid) {
+  function removalNoteUnchanged(ownerUid, uid, reviewedNotes) {
+    const current = loadFriendNotesState(ownerUid);
+    if (!current.ok || reviewedNotes === null) return !current.ok && reviewedNotes === null;
+    // Check only the target. With the snapshot pinned, its note is the
+    // remaining input to both the active filters and the protection warning.
+    return friendNoteRecordToken(current.state.notes[uid] || null) ===
+      friendNoteRecordToken(reviewedNotes[uid] || null);
+  }
+
+  async function removeSingleFollower(record, baseline, reviewedNotes, cancelSignal) {
+    const uid = record.uid;
     const canonicalUid = normalizeStableUid(uid);
     if (canonicalUid === null || canonicalUid !== uid) {
       return {
@@ -405,6 +415,74 @@
         requestSent: false,
       };
     }
+    const { ownerUid, latestSnapshot } = baseline.state;
+    // A new snapshot must not clear the reservation while the POST is in
+    // flight. The pacing delay between requests holds no storage/task lock.
+    const result = await withRelationshipTaskLock(ownerUid, () =>
+      removeFollowerUnderLock(record, baseline, reviewedNotes, cancelSignal)
+    );
+    if (result.failureKind === "UPDATE_ALREADY_RUNNING") {
+      const pending = readFollowerRemovalGuard(ownerUid, latestSnapshot.capturedAt);
+      return {
+        ok: false, requestSent: false,
+        failureKind: pending?.uids.has(uid) ? "REMOVAL_ALREADY_PENDING" : "REMOVAL_TASK_BUSY",
+      };
+    }
+    if (result.failureKind === "ACCOUNT_CHANGED_DURING_SCAN") {
+      return { ...result, failureKind: "ACCOUNT_CHANGED_DURING_REMOVAL", requestSent: false };
+    }
+    return result;
+  }
+
+  async function removeFollowerUnderLock(record, baseline, reviewedNotes, cancelSignal) {
+    const uid = record.uid;
+    if (cancelSignal?.aborted) return { ok: false, failureKind: "REMOVAL_STOPPED", requestSent: false };
+    const reserved = await setFollowerRemovalGuard(baseline, uid, true);
+    if (!reserved.ok) {
+      return {
+        ok: false,
+        failureKind: reserved.failureKind || "REMOVAL_GUARD_UNAVAILABLE",
+        requestSent: false,
+      };
+    }
+    // Check each item after the lock wait. A stop may cancel this read, but
+    // must never abort a POST whose outcome would then be unknown.
+    const session = cancelSignal?.aborted
+      ? null
+      : await verifySessionOwner(baseline.state.ownerUid, cancelSignal);
+    let result;
+    try {
+      if (cancelSignal?.aborted) {
+        result = { ok: false, failureKind: "REMOVAL_STOPPED", requestSent: false };
+      } else if (!session.ok) {
+        result = {
+          ok: false, requestSent: false,
+          failureKind: session.failureKind === "ACCOUNT_CHANGED_DURING_SCAN"
+            ? session.failureKind : "SESSION_UNVERIFIED",
+        };
+      } else if (!removalNoteUnchanged(baseline.state.ownerUid, uid, reviewedNotes)) {
+        result = { ok: false, failureKind: "REMOVAL_NOTE_CHANGED", requestSent: false };
+      } else {
+        result = await requestFollowerRemoval(uid, baseline.state);
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        failureKind: "REMOVAL_NETWORK_OUTCOME_UNKNOWN",
+        requestSent: true,
+        errorName: error && error.name ? String(error.name) : "Error",
+      };
+    }
+    if (!result.ok && followerRemovalOutcomeIsUncertain(result)) return result;
+    if (result.ok && !(await appendFollowerRemovalLog(baseline.state.ownerUid, record))) {
+      result.logFailed = true;
+    }
+    if (result.confirmationFailed) return { ...result, guardReleaseFailed: true };
+    const cleared = await setFollowerRemovalGuard(baseline, uid, false);
+    return cleared.ok ? result : { ...result, guardReleaseFailed: true };
+  }
+
+  async function requestFollowerRemoval(canonicalUid, { ownerUid: expectedOwnerUid, latestSnapshot }) {
     const ownerBefore = determineCurrentUid();
     if (!ownerBefore.ok || ownerBefore.uid !== expectedOwnerUid) {
       return {
@@ -526,15 +604,16 @@
     // Direct evidence: this exact UID was sent, Weibo answered with a validated
     // numeric ok > 0, and the owner never changed. Recorded here so both the
     // single and the batch path share one definition of "confirmed success".
-    // Awaited after the POST resolved, so the lock covers only the local write.
-    // Its outcome never downgrades this validated success.
-    await recordConfirmedFollowerRemoval(
+    // Keep the reservation if local reconciliation cannot be verified.
+    const confirmed = await recordConfirmedFollowerRemoval(
       expectedOwnerUid,
       canonicalUid,
-      Date.now()
+      Date.now(),
+      Date.parse(latestSnapshot.capturedAt)
     );
     return {
       ok: true,
+      confirmationFailed: !confirmed.ok,
       requestSent: true,
       httpStatus: response.status,
     };
@@ -724,6 +803,7 @@
       showFollowerFailure(owner);
       return;
     }
+    if (isPlainObject(viewState) && viewState.ownerUid !== owner.uid) return showToolkitHome();
     const view = isPlainObject(viewState)
       ? {
           query: typeof viewState.query === "string" ? viewState.query : "",
@@ -749,7 +829,7 @@
           scrollTop: 0,
           onBack: showFollowerHygiene,
         };
-    const body = showPanel("移除记录", view.onBack);
+    const body = showPanel("移除记录", ownerBackAction(owner.uid, view.onBack));
     body.append(
       createElement(
         "p",
@@ -828,6 +908,7 @@
           noteButton.type = "button";
           noteButton.addEventListener("click", () => {
             const savedView = {
+              ownerUid: owner.uid,
               query: String(search.value || ""),
               shown: Math.max(FOLLOWER_REMOVAL_LOG_PAGE_SIZE, shown),
               scrollTop: Number(body.scrollTop) || 0,
@@ -879,7 +960,7 @@
       }
       renderMore(initialLimit);
     }
-    search.addEventListener("input", () => renderList());
+    onCommittedInput(search, () => renderList());
     bindLoadMore(moreButton, list, renderMore, "a");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
@@ -896,6 +977,14 @@
     const filters = normalizeHygieneFilters(isPlainObject(raw) ? raw : {});
     delete filters.activeCount;
     return filters;
+  }
+
+  function validPresetThresholds(filters) {
+    return isPlainObject(filters) &&
+      ["statusesMax", "statusesMin", "followersMax", "followersMin", "friendsMax"].every((key) => {
+        const value = filters[key];
+        return value == null || value === "" || normalizeHygieneThreshold(value) !== null;
+      });
   }
 
   function loadHygienePresets(ownerUid) {
@@ -918,6 +1007,7 @@
         presets.push({
           name: entry.name,
           filters: hygienePresetFilters(entry.filters),
+          invalidThreshold: !validPresetThresholds(entry.filters),
         });
         if (presets.length >= FOLLOWER_HYGIENE_PRESET_LIMIT) break;
       }
@@ -977,7 +1067,7 @@
         entry.name.trim() === "" ||
         entry.name.length > FOLLOWER_HYGIENE_PRESET_NAME_MAX ||
         seenNames.has(entry.name) ||
-        !isPlainObject(entry.filters)
+        !validPresetThresholds(entry.filters)
       ) {
         return false;
       }
@@ -1047,6 +1137,24 @@
   }
 
   function followerRemovalResultMessage(result) {
+    if (result.failureKind === "REMOVAL_NOTE_CHANGED") {
+      return "友人档案已变化或读取状态改变，未发送请求。请重新核对。";
+    }
+    if (result.failureKind === "REMOVAL_ALREADY_CONFIRMED") {
+      return "此账号在其他页面已移除，未重复发送请求。";
+    }
+    if (result.failureKind === "REMOVAL_TASK_BUSY") {
+      return "其他标签页正在更新、恢复或移除粉丝，未发送请求。请稍后重新核对。";
+    }
+    if (result.failureKind === "REMOVAL_ALREADY_PENDING") {
+      return "此账号已有移除请求在等待确认。请先在微博中核实，再更新粉丝快照。";
+    }
+    if (result.failureKind === "REMOVAL_SNAPSHOT_CHANGED") {
+      return "无法确认粉丝快照仍是原来的版本，未执行移除。请重新打开粉丝体检。";
+    }
+    if (result.failureKind === "REMOVAL_GUARD_UNAVAILABLE" || result.failureKind === "STATE_LOCK_UNAVAILABLE") {
+      return "无法安全地保存移除保护记录，未发送请求。请检查本地存储后重试。";
+    }
     if (
       result.failureKind === "REMOVAL_SECURITY_CONTEXT_UNAVAILABLE" ||
       result.failureKind === "REMOVAL_INVALID_UID"
@@ -1057,7 +1165,10 @@
       result.failureKind === "ACCOUNT_CHANGED_DURING_REMOVAL" &&
       result.requestSent === false
     ) {
-      return "当前登录账号已变化，未执行移除。";
+      return "当前登录账号已变化，未执行移除。请刷新微博后重新核对。";
+    }
+    if (result.failureKind === "SESSION_UNVERIFIED") {
+      return "无法核实当前登录账号，未执行移除。请刷新微博并确认登录后重试。";
     }
     if (result.failureKind === "REMOVAL_API_FAILURE") {
       return "移除未成功，微博接口返回了失败结果。";
@@ -1067,8 +1178,8 @@
 
   function followerRemovalOutcomeIsUncertain(result) {
     return Boolean(
-      result.requestSent === true &&
-        result.failureKind !== "REMOVAL_API_FAILURE"
+      result.failureKind === "REMOVAL_ALREADY_PENDING" ||
+      (result.requestSent === true && result.failureKind !== "REMOVAL_API_FAILURE")
     );
   }
 
@@ -1081,23 +1192,22 @@
     }
   }
 
-  async function runFollowerRemovalBatch(records, expectedOwnerUid, options) {
+  async function runFollowerRemovalBatch(records, baseline, options) {
     const total = records.length;
     let success = 0;
     let failure = 0;
     let uncertain = 0;
+    const stopped = () => ({
+      outcome: "STOPPED",
+      total,
+      success,
+      failure,
+      uncertain,
+      notExecuted: total - success,
+      stoppedByUser: true,
+    });
     for (let index = 0; index < total; index += 1) {
-      if (options.isStopRequested()) {
-        return {
-          outcome: "STOPPED",
-          total,
-          success,
-          failure,
-          uncertain,
-          notExecuted: total - index,
-          stoppedByUser: true,
-        };
-      }
+      if (options.cancelSignal.aborted) return stopped();
       const record = records[index];
       reportFollowerBatchCallback(options.onProgress, {
         phase: "REQUESTING",
@@ -1105,21 +1215,14 @@
         total,
         record,
       });
-      let result;
-      try {
-        result = await removeSingleFollower(record.uid, expectedOwnerUid);
-      } catch (error) {
-        result = {
-          ok: false,
-          failureKind: "REMOVAL_NETWORK_OUTCOME_UNKNOWN",
-          requestSent: true,
-          errorName: error && error.name ? String(error.name) : "Error",
-        };
-      }
+      const result = await removeSingleFollower(record, baseline, options.reviewedNotes, options.cancelSignal);
+      if (result.failureKind === "REMOVAL_STOPPED") return stopped();
       reportFollowerBatchCallback(options.onResult, { record, result });
       if (!result.ok) {
-        if (followerRemovalOutcomeIsUncertain(result)) uncertain += 1;
-        else failure += 1;
+        if (result.requestSent) {
+          if (followerRemovalOutcomeIsUncertain(result)) uncertain += 1;
+          else failure += 1;
+        }
         return {
           outcome:
             uncertain > 0 ? "UNCERTAIN_FAILURE" : "KNOWN_FAILURE",
@@ -1127,24 +1230,14 @@
           success,
           failure,
           uncertain,
-          notExecuted: total - index - 1,
+          notExecuted: total - success - failure - uncertain,
           stoppedByUser: false,
           failedRecord: record,
           failedResult: result,
         };
       }
       success += 1;
-      if (options.isStopRequested()) {
-        return {
-          outcome: "STOPPED",
-          total,
-          success,
-          failure,
-          uncertain,
-          notExecuted: total - index - 1,
-          stoppedByUser: true,
-        };
-      }
+      if (options.cancelSignal.aborted) return stopped();
       if (index < total - 1) {
         reportFollowerBatchCallback(options.onProgress, {
           phase: "WAITING",
@@ -1152,18 +1245,7 @@
           total,
           record,
         });
-        await delay(FOLLOWER_BATCH_REMOVE_DELAY_MS);
-        if (options.isStopRequested()) {
-          return {
-            outcome: "STOPPED",
-            total,
-            success,
-            failure,
-            uncertain,
-            notExecuted: total - index - 1,
-            stoppedByUser: true,
-          };
-        }
+        await cancellableDelay(FOLLOWER_BATCH_REMOVE_DELAY_MS, options.cancelSignal);
       }
     }
     return {
@@ -1177,11 +1259,7 @@
     };
   }
 
-  async function startFollowerRemovalBatch(
-    records,
-    expectedOwnerUid,
-    options
-  ) {
+  async function startFollowerRemovalBatch(records, baseline, options) {
     if (followerRemovalInFlight) {
       return {
         outcome: "BUSY",
@@ -1207,11 +1285,7 @@
     followerRemovalInFlight = true;
     syncBeforeUnloadGuard();
     try {
-      return await runFollowerRemovalBatch(
-        records,
-        expectedOwnerUid,
-        options
-      );
+      return await runFollowerRemovalBatch(records, baseline, options);
     } finally {
       followerRemovalInFlight = false;
       syncBeforeUnloadGuard();
@@ -1316,6 +1390,9 @@
         "wfr-success"
       );
       item.append(removedStatus);
+      if (removalState.messages.has(record.uid)) {
+        item.append(createElement("p", removalState.messages.get(record.uid), "wfr-error"));
+      }
       item.append(
         createElement(
           "p",
@@ -1332,6 +1409,7 @@
       removedButton.type = "button";
       removedButton.disabled = true;
       refreshButton.type = "button";
+      refreshButton.disabled = batchActive || followerRemovalInFlight;
       refreshButton.addEventListener("click", () => void updateFollowersNow());
       actions.append(removedButton, refreshButton);
     } else if (uncertain) {
@@ -1430,13 +1508,17 @@
           removeButton.focus();
         });
         confirmButton.addEventListener("click", async () => {
+          if (!panelRoot?.contains(confirmation) || followerRemovalInFlight) return;
           cancelButton.disabled = true;
           confirmButton.disabled = true;
           if (typeof removalState.clearSingleConfirmation === "function") {
             removalState.clearSingleConfirmation(dismissThisConfirmation);
           }
           status.textContent = "正在移除…";
-          await removalState.confirmRemoval(record);
+          status.setAttribute("role", "status");
+          status.setAttribute("tabindex", "-1");
+          status.focus();
+          await removalState.confirmRemoval(record, status);
         });
         confirmationActions.append(cancelButton, confirmButton);
         confirmation.append(confirmationActions);
@@ -1499,14 +1581,13 @@
       showFollowerFailure(owner);
       return;
     }
+    if (restoredView && restoredView.ownerUid !== owner.uid) return showToolkitHome();
     const loaded = loadFollowerState(owner.uid);
     if (!loaded.ok) {
       showFollowerFailure(loaded);
       return;
     }
     const body = showPanel("粉丝体检", true);
-    // The selection bar docks against the panel's bottom edge.
-    body.classList.add("wfr-body-flush");
     const snapshot = loaded.state.latestSnapshot;
     if (snapshot === null) {
       body.append(
@@ -1527,30 +1608,31 @@
       body.append(updateButton);
       return;
     }
-    // Child views keep the outcome of this snapshot's removals, including any
-    // unknown result that must stay ineligible until a fresh snapshot is read.
+    // A child view can restore the messages and selection of this snapshot only.
+    const sameSnapshot = restoredView !== null &&
+      restoredView.snapshotToken === JSON.stringify(snapshot);
     const previousResults =
-      restoredView !== null &&
-      restoredView.ownerUid === owner.uid &&
-      restoredView.snapshotCapturedAt === snapshot.capturedAt &&
-      isPlainObject(restoredView.removalResults)
+      sameSnapshot && isPlainObject(restoredView.removalResults)
         ? restoredView.removalResults
         : null;
     const successfullyRemovedUids = new Set(previousResults?.successfullyRemovedUids);
-    // Accounts this Toolkit has already removed but the snapshot still lists.
-    // They are left out of the results, so the list moves on by itself and the
-    // next batch can be picked without refreshing the snapshot first. The set
-    // starts from the removals confirmed after this snapshot was taken, which
-    // makes it survive closing the panel or reloading the page.
-    const hiddenRemovedUids = new Set();
-    {
-      const snapshotTime = Date.parse(snapshot.capturedAt);
-      const pending = loadFollowerRemovalPending(owner.uid).pending;
+    const uncertainRemovalUids = new Set();
+    const snapshotTime = Date.parse(snapshot.capturedAt);
+    // Another tab may have sent a request after these cards were drawn. Merge
+    // its results before reviewing a selection, even for an off-page account.
+    function refreshStoredRemovals() {
+      const guard = readFollowerRemovalGuard(owner.uid, snapshot.capturedAt);
+      if (guard === null) return null;
+      const before = successfullyRemovedUids.size + uncertainRemovalUids.size;
+      const confirmed = loadFollowerRemovalPending(owner.uid);
+      if (!confirmed.ok) return null;
+      const pending = confirmed.pending;
       for (const uid of Object.keys(pending)) {
-        if (pending[uid].confirmedAt > snapshotTime) hiddenRemovedUids.add(uid);
+        if (confirmedRemovalApplies(pending[uid], snapshotTime)) successfullyRemovedUids.add(uid);
       }
+      for (const uid of guard.uids) uncertainRemovalUids.add(uid);
+      return before !== successfullyRemovedUids.size + uncertainRemovalUids.size;
     }
-    const uncertainRemovalUids = new Set(previousResults?.uncertainRemovalUids);
     const removalMessages = new Map(previousResults?.messages);
     const selectedUids = new Set();
     let currentPage = 1;
@@ -1563,6 +1645,7 @@
     // hand still works; that is a decision about one named account.
     let protectedReasons = new Map();
     let notedUidsSnapshot = null;
+    let notesRaw;
     let protectionNotice = "";
 
     let syncNoteTagOptions = () => {};
@@ -1572,19 +1655,20 @@
     // open. What the page says is brought in line every time: the warning
     // below the summary and the note on each visible card. A protection that
     // has silently weakened would be worse than none.
-    function refreshProtection() {
-      const notes = loadFriendNotesState(owner.uid);
+    function refreshProtection(notes) {
+      const visibleBefore = visibleProtectionSignature();
       const noted = notes.ok ? notes.state.notes : null;
+      notesRaw = notes.raw;
       notedUidsSnapshot = noted;
       syncNoteTagOptions();
       protectionNotice = notes.ok
         ? ""
-        : "友人档案现在无法读取：批量选择只会跳过快照中你也关注的账号，不再跳过有友人档案的账号。";
-      const visibleBefore = visibleProtectionSignature();
+        : "友人档案现在无法读取，批量选择无法跳过有档案的账号。请逐个核对名单。";
       protectedReasons = new Map();
       for (const record of snapshot.records) {
         const reasons = [];
         if (record.ownerFollowing === true) reasons.push("快照中你也关注");
+        if (record.ownerFollowing === null) reasons.push("快照中关注状态未知");
         if (noted !== null && hasOwn(noted, record.uid)) reasons.push("有友人档案");
         if (reasons.length > 0) protectedReasons.set(record.uid, reasons.join("、"));
       }
@@ -1595,39 +1679,40 @@
       if (visibleProtectionSignature() !== visibleBefore) refreshVisibleCards();
     }
 
-    function visibleProtectionSignature() {
-      return [...cardNodes.keys()]
-        .map((uid) => {
-          const note =
-            notedUidsSnapshot !== null && hasOwn(notedUidsSnapshot, uid)
-              ? notedUidsSnapshot[uid]
-              : null;
-          return (
-            uid +
-            ":" +
-            (protectedReasons.get(uid) || "") +
-            ":" +
-            (note
-              ? String(note.updatedAt || "") +
-                ":" +
-                (Array.isArray(note.tags) ? note.tags.join(",") : "") +
-                ":" +
-                String(note.note || "")
-              : "")
-          );
-        })
-        .join("|");
+    // Notes can change membership as well as protection. Reapply note-dependent
+    // filters before using a selection, even if the user has not changed pages.
+    function refreshForSelection() {
+      const changed = refreshStoredRemovals();
+      if (changed === null) {
+        invalidateBatchConfirmation();
+        selectionMessage = "无法读取移除保护记录，请重新打开粉丝体检。";
+        renderSelectionToolbar();
+        return false;
+      }
+      const notes = loadFriendNotesState(owner.uid);
+      const filtersUseNotes =
+        queryInput.input.value.trim() !== "" || noteMode.value !== "ALL" || noteTag.value !== "";
+      if (changed || (filtersUseNotes && notes.raw !== notesRaw)) {
+        renderResults(false, notes);
+      } else {
+        refreshProtection(notes);
+      }
+      return true;
     }
 
-    // The protection each account in a reviewed list had when it was shown.
-    function protectionSignature(records) {
-      return records
-        .map((record) => protectedReasons.get(record.uid) || "")
-        .join("|");
+    function visibleProtectionSignature() {
+      return protectionSignature([...cardNodes.keys()]);
+    }
+
+    // Editing an existing note leaves its protection label unchanged. Include
+    // the actual reviewed version, even when that account is on another page.
+    function protectionSignature(uids) {
+      return JSON.stringify([protectionNotice, uids.map((uid) => [
+        uid, protectedReasons.get(uid), friendNoteRecordToken(notedUidsSnapshot?.[uid] || null),
+      ])]);
     }
 
     let selectionMessage = "";
-    let batchStopRequested = false;
     let batchStatus = null;
     let batchConfirmation = null;
     let filterInputs = [];
@@ -1635,10 +1720,10 @@
     let currentPagination = null;
     let activeSingleConfirmationDismiss = null;
     function clearPendingFilterInput() {
-      if (filterInputTimer !== null) {
-        clearTimeout(filterInputTimer);
-        filterInputTimer = null;
-      }
+      if (filterInputTimer === null) return false;
+      clearTimeout(filterInputTimer);
+      filterInputTimer = null;
+      return true;
     }
     function flushPendingFilterInput() {
       if (filterInputTimer !== null) {
@@ -1695,6 +1780,7 @@
         dismissSingleConfirmation();
         invalidateBatchConfirmation();
         const saved = captureHygieneViewState();
+        if (!saved) return;
         showFriendNoteDetail(owner.uid, uid, null, () =>
           showFollowerHygiene(saved)
         );
@@ -1742,6 +1828,7 @@
 
     function changeSelection(record, checked, input) {
       if (
+        cardSelectionInputs.get(record.uid) !== input ||
         (batchStatus && batchStatus.active) ||
         followerRemovalInFlight || followerUpdateRunning || updateRunning
       ) {
@@ -1779,7 +1866,30 @@
       renderSelectionToolbar();
     }
 
-    async function confirmRemoval(record) {
+    function applyRemovalResult(record, result) {
+      selectedUids.delete(record.uid);
+      if (result.ok || result.failureKind === "REMOVAL_ALREADY_CONFIRMED") {
+        successfullyRemovedUids.add(record.uid);
+        uncertainRemovalUids.delete(record.uid);
+        removalMessages.delete(record.uid);
+        if (result.logFailed) removalMessages.set(record.uid, "移除记录未能保存。");
+      } else {
+        removalMessages.set(record.uid, followerRemovalResultMessage(result));
+        if (followerRemovalOutcomeIsUncertain(result)) uncertainRemovalUids.add(record.uid);
+      }
+      if (result.guardReleaseFailed) {
+        selectionMessage = "本地移除状态未能完整保存，请先更新粉丝快照。";
+      }
+      refreshCard(record.uid);
+      renderSelectionToolbar();
+    }
+
+    async function confirmRemoval(record, status) {
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+      if (filterInputTimer !== null) {
+        flushPendingFilterInput();
+        return;
+      }
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) {
         removalMessages.set(record.uid, "请等待当前移除操作完成。");
         refreshCard(record.uid);
@@ -1791,44 +1901,55 @@
         return;
       }
       invalidateBatchConfirmation();
+      // Keep the current cards (and scroll position) intact. Restore only
+      // controls that were enabled, including refresh actions from a prior run.
+      const enabled = [];
+      for (const tag of ["button", "input", "select"]) {
+        for (const control of body.querySelectorAll(tag)) {
+          if (!control.disabled) enabled.push(control);
+        }
+      }
       followerRemovalInFlight = true;
+      setPanelExitLocked(true);
       syncBeforeUnloadGuard();
+      const stalled = setTimeout(() => {
+        status.textContent = "移除操作仍在进行。刷新会退出，重试前请先在微博中核实结果。";
+      }, FOLLOWER_BATCH_STALL_HINT_MS);
       let result;
       try {
-        result = await removeSingleFollower(record.uid, owner.uid);
-      } catch (error) {
-        result = {
-          ok: false,
-          failureKind: "REMOVAL_NETWORK_OUTCOME_UNKNOWN",
-          requestSent: true,
-          errorName: error && error.name ? String(error.name) : "Error",
-        };
+        for (const control of enabled) control.disabled = true;
+        result = await removeSingleFollower(record, loaded, notedUidsSnapshot);
       } finally {
+        clearTimeout(stalled);
         followerRemovalInFlight = false;
+        setPanelExitLocked(false);
         syncBeforeUnloadGuard();
+        for (const control of enabled) control.disabled = false;
+        syncPresetButtons();
       }
-      if (result.ok) {
-        successfullyRemovedUids.add(record.uid);
-        uncertainRemovalUids.delete(record.uid);
-        removalMessages.delete(record.uid);
-        selectedUids.delete(record.uid);
-        void appendFollowerRemovalLog(owner.uid, record);
-      } else {
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+      if (result.failureKind === "REMOVAL_NOTE_CHANGED") {
         removalMessages.set(record.uid, followerRemovalResultMessage(result));
-        if (followerRemovalOutcomeIsUncertain(result)) {
-          uncertainRemovalUids.add(record.uid);
-        }
-        selectedUids.delete(record.uid);
+        renderResults(false);
+        summaryLine.textContent += " · " + followerRemovalResultMessage(result);
+        summaryLine.setAttribute("tabindex", "-1");
+        summaryLine.focus();
+        return;
       }
-      invalidateBatchConfirmation();
-      refreshCard(record.uid);
-      renderSelectionToolbar();
+      const restoreFocus = document.activeElement === status;
+      applyRemovalResult(record, result);
+      if (restoreFocus) {
+        const card = cardNodes.get(record.uid);
+        card.setAttribute("tabindex", "-1");
+        card.focus();
+      }
     }
 
     // One compact factual line instead of four stacked rows. The filtering
     // caveat keeps its own muted line: the API result is never claimed complete.
     const summaryLine = createElement("p", "", "wfr-row wfr-hygiene-summary");
     const protectionLine = createElement("p", "", "wfr-muted wfr-hygiene-preset-status");
+    protectionLine.setAttribute("role", "status");
     body.append(summaryLine, protectionLine);
     appendFollowerVisibilityNote(body, snapshot);
 
@@ -1868,7 +1989,9 @@
     removalLogButton.type = "button";
     removalLogButton.addEventListener("click", () => {
       const saved = captureHygieneViewState();
+      if (!saved) return;
       showFollowerRemovalLog({
+        ownerUid: owner.uid,
         onBack: () => showFollowerHygiene(saved),
       });
     });
@@ -1899,7 +2022,12 @@
     presetRow.append(presetSelect, presetName, presetSave, presetDelete);
     presetGroup.append(presetRow, presetStatus);
     controls.append(presetGroup);
-    let presets = loadHygienePresets(owner.uid);
+    const storedPresets = loadFollowerHygienePresetsForBackup(owner.uid);
+    // Salvage readable entries for viewing only. Every edit requires a valid list under lock.
+    let presets = storedPresets.ok ? storedPresets.state?.presets || [] : loadHygienePresets(owner.uid);
+    const unreadablePresets = "筛选方案无法读取或数据不完整，未改动原有方案。";
+    if (!storedPresets.ok) presetStatus.textContent = unreadablePresets;
+    let presetBusy = false;
 
     function renderPresetOptions(selectedName) {
       clearNode(presetSelect);
@@ -1915,14 +2043,15 @@
         presetSelect.append(option);
       }
       presetSelect.value = selectedName || "";
-      syncPresetDeleteButton();
+      syncPresetButtons();
     }
 
     // A save that was waiting for its lock can finish after a batch has
     // started and disabled these controls; it must not switch one back on.
-    function syncPresetDeleteButton() {
-      presetDelete.disabled =
-        presetSelect.value === "" || Boolean(batchStatus && batchStatus.active);
+    function syncPresetButtons() {
+      const busy = presetBusy || followerRemovalInFlight || Boolean(batchStatus?.active);
+      presetSave.disabled = busy;
+      presetDelete.disabled = busy || presetSelect.value === "";
     }
 
     function buildHygieneSelect(labelText, options) {
@@ -2073,8 +2202,10 @@
       "请先设置至少一个筛选条件。",
       "wfr-muted"
     );
+    prompt.setAttribute("role", "status");
     const paginationBar = createElement("div", null, "wfr-hygiene-bar");
     const paginationSummary = createElement("span", "", "wfr-muted");
+    paginationSummary.setAttribute("tabindex", "-1");
     const paginationActions = createElement("div", null, "wfr-actions");
     const previousButton = createElement("button", "上一页", "wfr-button");
     const nextButton = createElement("button", "下一页", "wfr-button");
@@ -2092,6 +2223,7 @@
     const selectionToolbar = createElement("div", null, "wfr-selection-bar");
     const selectionControls = createElement("div", null, "wfr-selection-row");
     const selectionCountNode = createElement("span", "", "wfr-selection-count");
+    selectionCountNode.setAttribute("tabindex", "-1");
     const selectCurrentPageButton = createElement(
       "button",
       "选择当前页",
@@ -2160,6 +2292,18 @@
       while (node.childNodes.length > 0) {
         node.removeChild(node.childNodes[0]);
       }
+    }
+
+    const thresholdError = "数量筛选条件必须是非负整数，请修改标出的输入框或留空。";
+
+    function invalidThreshold() {
+      let invalid = false;
+      for (const { input } of [statusesMax, statusesMin, followersMax, followersMin, friendsMax]) {
+        const bad = input.validity?.badInput || (input.value !== "" && normalizeHygieneThreshold(input.value) === null);
+        input.setAttribute("aria-invalid", String(bad));
+        if (bad) invalid = true;
+      }
+      return invalid;
     }
 
     function readFilters() {
@@ -2251,8 +2395,10 @@
         nextButton.disabled = true;
         return;
       }
+      const active = document.activeElement;
       previousButton.disabled = !currentPagination.hasPrevious || batchActive;
       nextButton.disabled = !currentPagination.hasNext || batchActive;
+      if (!batchActive && active?.disabled && paginationActions.contains(active)) paginationSummary.focus();
     }
 
     function eligibleVisibleUids() {
@@ -2262,11 +2408,13 @@
     }
 
     function renderSelectionToolbar() {
+      const active = document.activeElement;
       const batchActive = Boolean(batchStatus && batchStatus.active);
       const busy =
         followerRemovalInFlight || followerUpdateRunning || updateRunning;
       selectionToolbar.hidden =
         currentPageMatches.length === 0 && !batchActive;
+      setToolkitClass(body, "wfr-body-flush", !selectionToolbar.hidden);
       selectionControls.hidden = batchActive;
       batchControls.hidden = !batchActive;
       // While a batch runs the bar holds the only stop control, so it floats
@@ -2294,7 +2442,7 @@
         batchProgressNode.textContent = batchStatus.stopRequested
           ? "正在等待当前操作完成…"
           : batchStatus.current > 0
-            ? "正在移除：" +
+            ? (batchStatus.waiting ? "等待下一次移除，已完成：" : "正在移除：") +
               String(batchStatus.current) +
               " / " +
               String(batchStatus.total)
@@ -2312,7 +2460,7 @@
             " 秒没有完成。可以继续等待；刷新页面会立即退出，但“" +
             batchStatus.currentName +
             "”的结果将无法确认。"
-          : batchStatus.currentName
+          : !batchStatus.waiting && batchStatus.currentName
             ? "当前账号：" + batchStatus.currentName
             : "";
         reserveSelectionBarSpace();
@@ -2320,6 +2468,9 @@
       }
       selectionMessageNode.textContent = selectionMessage;
       reserveSelectionBarSpace();
+      if (!busy && !selectionToolbar.hidden && active?.disabled && selectionControls.contains(active)) {
+        selectionCountNode.focus();
+      }
     }
 
     // The bar floats over the bottom of the scroll area. Telling the scroller
@@ -2361,6 +2512,7 @@
     // Deliberate, local, current-page only. Ineligible cards carry no checkbox
     // and are simply skipped; fewer than a full page is not an error.
     function selectCurrentPage() {
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) {
         selectionMessage = "请等待当前移除操作完成。";
         renderSelectionToolbar();
@@ -2373,7 +2525,7 @@
       }
       flushPendingFilterInput();
       invalidateBatchConfirmation();
-      refreshProtection();
+      if (!refreshForSelection()) return;
       let refused = 0;
       let skipped = 0;
       for (const uid of eligibleVisibleUids()) {
@@ -2419,6 +2571,7 @@
     // results, across pages. It selects accounts the user has not scrolled to,
     // so it says how many; the confirmation still lists every one of them.
     function fillSelection() {
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) {
         selectionMessage = "请等待当前移除操作完成。";
         renderSelectionToolbar();
@@ -2431,7 +2584,7 @@
       }
       flushPendingFilterInput();
       invalidateBatchConfirmation();
-      refreshProtection();
+      if (!refreshForSelection()) return;
       const visible = new Set(currentPageMatches.map((match) => match.record.uid));
       let added = 0;
       let offPage = 0;
@@ -2504,8 +2657,14 @@
         batchPanel.append(
           createElement("p", "批量移除已停止。", "wfr-error")
         );
+        if (summary.failedResult && !summary.failedResult.requestSent) {
+          batchPanel.append(createElement("p", followerRemovalResultMessage(summary.failedResult), "wfr-error"));
+        }
       }
       addLine(batchPanel, "成功", summary.success);
+      if (batchStatus.logFailures > 0) {
+        batchPanel.append(createElement("p", String(batchStatus.logFailures) + " 条移除记录未能保存。", "wfr-error"));
+      }
       if (summary.failure > 0) {
         addLine(batchPanel, "失败", summary.failure);
       }
@@ -2538,8 +2697,11 @@
       if (summary.success > 0) appendManualSnapshotRefresh(batchPanel);
     }
 
-    function selectedRecords() {
-      return currentMatches
+    // Prune against the full filtered result, never just the visible page.
+    // The toolbar limit, checkbox state and reviewed list share this same set.
+    function reconcileSelection() {
+      if (!selectedUids.size) return [];
+      const records = currentMatches
         .filter((match) =>
           selectedUids.has(match.record.uid) &&
           normalizeStableUid(match.record.uid) === match.record.uid &&
@@ -2547,9 +2709,16 @@
           !uncertainRemovalUids.has(match.record.uid)
         )
         .map((match) => match.record);
+      if (records.length !== selectedUids.size) {
+        selectedUids.clear();
+        for (const record of records) selectedUids.add(record.uid);
+        selectionMessage = "已取消选择不再匹配或无法移除的账号。";
+      }
+      return records;
     }
 
     function showBatchConfirmation() {
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) {
         selectionMessage = "请等待当前移除操作完成。";
         renderSelectionToolbar();
@@ -2564,15 +2733,17 @@
       dismissSingleConfirmation();
       // The list about to be reviewed is marked with the protection as it is
       // now, not as it was when the accounts were selected.
-      refreshProtection();
-      const records = selectedRecords();
+      if (!refreshForSelection()) return;
+      const records = reconcileSelection();
+      renderSelectionToolbar();
       if (
         records.length === 0 ||
         records.length > FOLLOWER_BATCH_MAX_SELECTION
       ) {
         return;
       }
-      const reviewedProtection = protectionSignature(records);
+      const reviewedUids = records.map((record) => record.uid);
+      const reviewedProtection = protectionSignature(reviewedUids);
       batchStatus = null;
       batchConfirmation = null;
       clearNode(batchPanel);
@@ -2616,7 +2787,7 @@
           )
         );
       }
-      const warning = createElement("p", "将修改真实微博关系，无法自动恢复。", "wfr-error");
+      const warning = createElement("p", protectionNotice + "将修改真实微博关系，无法自动恢复。", "wfr-error");
       warning.id = "wfr-batch-removal-warning";
       confirmation.append(names, warning);
       const actions = createElement("div", null, "wfr-actions");
@@ -2659,8 +2830,12 @@
           renderSelectionToolbar();
           return;
         }
-        const currentRecords = selectedRecords();
+        if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+        flushPendingFilterInput();
+        if (!refreshForSelection()) return;
+        const currentRecords = reconcileSelection();
         if (
+          batchConfirmation !== confirmation ||
           currentRecords.length === 0 ||
           currentRecords.length > FOLLOWER_BATCH_MAX_SELECTION ||
           currentRecords.length !== records.length ||
@@ -2672,10 +2847,7 @@
           renderSelectionToolbar();
           return;
         }
-        // Same accounts, but one of them has since gained or lost a note: the
-        // list the user reviewed no longer says what it should.
-        refreshProtection();
-        if (protectionSignature(currentRecords) !== reviewedProtection) {
+        if (protectionSignature(reviewedUids) !== reviewedProtection) {
           invalidateBatchConfirmation();
           selectionMessage = "名单中有账号的友人档案或关注状态已变化，请重新核对后确认。";
           showBatchConfirmation();
@@ -2725,8 +2897,10 @@
     }
 
     async function beginBatchRemoval(records) {
-      batchStopRequested = false;
+      let logFailures = 0;
+      const stopController = new AbortController();
       batchStatus = {
+        stopController,
         active: true,
         current: 0,
         total: records.length,
@@ -2742,9 +2916,11 @@
         renderBatchPanel();
         refreshVisibleCards();
         stopBatchButton.focus();
-        const batchPromise = startFollowerRemovalBatch(records, owner.uid, {
-          isStopRequested: () => batchStopRequested,
+        const batchPromise = startFollowerRemovalBatch(records, loaded, {
+          reviewedNotes: notedUidsSnapshot,
+          cancelSignal: stopController.signal,
           onProgress(progress) {
+            batchStatus.waiting = progress.phase === "WAITING";
             batchStatus.current = progress.current;
             batchStatus.currentName =
               progress.record.screenName || progress.record.uid;
@@ -2752,26 +2928,9 @@
             renderSelectionToolbar();
           },
           onResult(entry) {
-            const record = entry.record;
-            const result = entry.result;
             clearStalledRequestWatch();
-            selectedUids.delete(record.uid);
-            if (result.ok) {
-              successfullyRemovedUids.add(record.uid);
-              uncertainRemovalUids.delete(record.uid);
-              removalMessages.delete(record.uid);
-              void appendFollowerRemovalLog(owner.uid, record);
-            } else {
-              removalMessages.set(
-                record.uid,
-                followerRemovalResultMessage(result)
-              );
-              if (followerRemovalOutcomeIsUncertain(result)) {
-                uncertainRemovalUids.add(record.uid);
-              }
-            }
-            refreshCard(record.uid);
-            renderSelectionToolbar();
+            if (entry.result.logFailed) logFailures += 1;
+            applyRemovalResult(entry.record, entry.result);
           },
         });
         const summary = await batchPromise;
@@ -2781,15 +2940,17 @@
           total: summary.total,
           currentName: "",
           stopRequested: summary.stoppedByUser,
+          logFailures,
           summary,
         };
       } finally {
         clearStalledRequestWatch();
         batchStatus.active = false;
         for (const input of filterInputs) input.disabled = false;
-        syncPresetDeleteButton();
+        syncPresetButtons();
         setPanelExitLocked(false);
       }
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
       // Redraw from the first page: the accounts just removed drop out of the
       // list and the next candidates move up, ready for another batch.
       const focusWasInBatchControls = batchControls.contains(document.activeElement);
@@ -2803,10 +2964,24 @@
       }
     }
 
-    function renderResults(resetPage) {
-      if (batchStatus && batchStatus.active) return;
+    function renderResults(resetPage, notes) {
+      if (followerRemovalInFlight || (batchStatus && batchStatus.active)) return;
       clearPendingFilterInput();
       dismissSingleConfirmation();
+      invalidateBatchConfirmation();
+      if (!notes && refreshStoredRemovals() === null) {
+        clearNode(body);
+        // Preserve the known outcome of any POSTs, but offer no further
+        // selections while the protection data cannot be verified.
+        currentMatches = [];
+        if (batchStatus?.summary) {
+          body.append(batchPanel);
+          renderBatchPanel();
+        }
+        body.append(createElement("p", "无法读取移除保护记录。请重新打开粉丝体检或更新粉丝快照。", "wfr-error"));
+        if (!batchStatus?.summary?.success) appendManualSnapshotRefresh(body);
+        return;
+      }
       if (resetPage) {
         currentPage = 1;
         clearSelection();
@@ -2819,19 +2994,16 @@
       cardSelectionInputs.clear();
       // A card that was just removed keeps saying so until the list is next
       // redrawn; from then on it is one of the hidden ones.
-      for (const uid of successfullyRemovedUids) hiddenRemovedUids.add(uid);
-      refreshProtection();
-      const result = filterFollowerSnapshot(
-        snapshot,
-        readFilters(),
-        notedUidsSnapshot
-      );
+      refreshProtection(notes || loadFriendNotesState(owner.uid));
+      const invalid = invalidThreshold();
+      const result = filterFollowerSnapshot(snapshot, invalid ? {} : readFilters(), notedUidsSnapshot);
       const matches = sortHygieneMatches(
-        result.matches.filter((match) => !hiddenRemovedUids.has(match.record.uid)),
+        result.matches.filter((match) => !successfullyRemovedUids.has(match.record.uid)),
         sortSelect.value
       );
       const hiddenCount = result.matches.length - matches.length;
       currentMatches = matches;
+      reconcileSelection();
       summaryLine.textContent =
         "快照：" +
         formatMinute(snapshot.capturedAt) +
@@ -2845,6 +3017,8 @@
               ? "（另有 " + String(hiddenCount) + " 个已移除，不再列出）"
               : ""));
       renderFilterBar(result.filters);
+      prompt.textContent = invalid ? thresholdError : "请先设置至少一个筛选条件。";
+      prompt.className = invalid ? "wfr-error" : "wfr-muted";
       prompt.hidden = result.filters.activeCount !== 0;
       if (result.filters.activeCount === 0) {
         paginationSummary.textContent = "";
@@ -2921,7 +3095,7 @@
     });
     stopBatchButton.addEventListener("click", () => {
       if (batchStatus === null || !batchStatus.active) return;
-      batchStopRequested = true;
+      batchStatus.stopController.abort();
       batchStatus.stopRequested = true;
       renderSelectionToolbar();
     });
@@ -2940,7 +3114,7 @@
       sortSelect.value = "SNAPSHOT";
       presetSelect.value = "";
       presetStatus.textContent = "";
-      syncPresetDeleteButton();
+      syncPresetButtons();
       renderResults(true);
     });
     collapseButton.addEventListener("click", () => {
@@ -2952,87 +3126,87 @@
     renderPresetOptions("");
     presetSelect.addEventListener("change", () => {
       presetStatus.textContent = "";
-      syncPresetDeleteButton();
+      syncPresetButtons();
       const chosen = presets.find((preset) => preset.name === presetSelect.value);
       if (!chosen || (batchStatus && batchStatus.active)) return;
+      if (chosen.invalidThreshold) {
+        presetStatus.textContent = "方案中的数量筛选条件无效，未应用此方案。";
+        presetSelect.value = "";
+        syncPresetButtons();
+        return;
+      }
       presetName.value = chosen.name;
       applyFilters(chosen.filters);
       renderResults(true);
     });
-    presetSave.addEventListener("click", async () => {
+    async function changePreset(name, filters) {
+      if (presetBusy || followerRemovalInFlight || batchStatus?.active || !name) return;
+      const deleting = filters === null;
+      const original = presets.find((preset) => preset.name === name);
+      if (deleting && !original) return;
+      presetBusy = true;
+      syncPresetButtons();
+      try {
+        const outcome = await withHygienePresetsLock(owner.uid, () => {
+          if (!isCurrentOwner(owner.uid) || !document.body.contains(body)) return { kind: "STALE" };
+          const loaded = loadFollowerHygienePresetsForBackup(owner.uid);
+          if (!loaded.ok) return { kind: "UNREADABLE" };
+          const latest = loaded.state?.presets || [];
+          const index = latest.findIndex((preset) => preset.name === name);
+          if (JSON.stringify(latest[index]) !== JSON.stringify(original)) {
+            return { kind: "CLASH", latest };
+          }
+          if (index < 0 && latest.length >= FOLLOWER_HYGIENE_PRESET_LIMIT) return { kind: "FULL", latest };
+          const next = latest.slice();
+          if (deleting) next.splice(index, 1);
+          else if (index < 0) next.push({ name, filters });
+          else next[index] = { name, filters };
+          if (!saveHygienePresets(owner.uid, next)) return { kind: "FAILED", latest };
+          return { kind: "SAVED", latest: next };
+        });
+        if (outcome?.latest) {
+          presets = outcome.latest;
+          renderPresetOptions(outcome.kind === "SAVED" && !deleting ? name : "");
+        }
+        if (outcome?.kind === "STALE") {
+          presetStatus.textContent = "当前登录账号已变化，未改动方案。";
+        } else if (outcome?.kind === "UNREADABLE") {
+          presetStatus.textContent = unreadablePresets;
+        } else if (outcome?.kind === "CLASH") {
+          presetStatus.textContent = "另一个标签页已更改方案“" + name + "”。列表已更新，请核对后再操作。";
+        } else if (outcome?.kind === "FULL") {
+          presetStatus.textContent = "最多保存 " + String(FOLLOWER_HYGIENE_PRESET_LIMIT) + " 个方案，请先删除一个。";
+        } else if (outcome?.kind === "SAVED") {
+          presetStatus.textContent = deleting
+            ? "已删除方案“" + name + "”。当前筛选条件没有变化。"
+            : (original ? "已更新" : "已保存") + "方案“" + name + "”。";
+        } else {
+          presetStatus.textContent = "无法确认方案是否已" + (deleting ? "删除" : "保存") + "，请重新打开粉丝体检查看。";
+        }
+      } finally {
+        presetBusy = false;
+        syncPresetButtons();
+      }
+    }
+
+    presetSave.addEventListener("click", () => {
       const name = String(presetName.value || "").trim();
-      const filters = normalizeHygieneFilters(readFilters());
-      if (name === "") {
-        presetStatus.textContent = "请先填写方案名称。";
+      if (name === "" || name.length > FOLLOWER_HYGIENE_PRESET_NAME_MAX) {
+        presetStatus.textContent = "请填写不超过 " + FOLLOWER_HYGIENE_PRESET_NAME_MAX + " 个字的方案名称。";
         return;
       }
+      if (invalidThreshold()) {
+        presetStatus.textContent = thresholdError;
+        return;
+      }
+      const filters = normalizeHygieneFilters(readFilters());
       if (filters.activeCount === 0) {
         presetStatus.textContent = "请先设置至少一个筛选条件。";
         return;
       }
-      // Whether this tab already knew the name decides what a clash means:
-      // updating one's own set is intended, replacing a set another tab has
-      // just created under the same name is not.
-      const knownHere = presets.some((preset) => preset.name === name);
-      const outcome = await withHygienePresetsLock(owner.uid, async () => {
-        const latest = loadHygienePresets(owner.uid);
-        const existing = latest.findIndex((preset) => preset.name === name);
-        if (existing >= 0 && !knownHere) return { kind: "CLASH", latest };
-        if (existing < 0 && latest.length >= FOLLOWER_HYGIENE_PRESET_LIMIT) {
-          return { kind: "FULL", latest };
-        }
-        const next = latest.slice();
-        const entry = { name, filters: hygienePresetFilters(filters) };
-        if (existing < 0) next.push(entry);
-        else next[existing] = entry;
-        if (!saveHygienePresets(owner.uid, next)) return { kind: "FAILED", latest };
-        return { kind: existing < 0 ? "ADDED" : "UPDATED", latest: next };
-      });
-      if (outcome === null) {
-        presetStatus.textContent = "暂时无法安全地保存方案，请稍后重试。";
-        return;
-      }
-      presets = outcome.latest;
-      if (outcome.kind === "CLASH") {
-        renderPresetOptions("");
-        presetStatus.textContent =
-          "另一个标签页刚保存了同名方案“" + name + "”，这次没有覆盖它。列表已更新；再次保存会替换它。";
-        return;
-      }
-      if (outcome.kind === "FULL") {
-        renderPresetOptions("");
-        presetStatus.textContent =
-          "最多保存 " + String(FOLLOWER_HYGIENE_PRESET_LIMIT) + " 个方案，请先删除一个。";
-        return;
-      }
-      if (outcome.kind === "FAILED") {
-        renderPresetOptions(presetSelect.value);
-        presetStatus.textContent = "方案未能保存。";
-        return;
-      }
-      renderPresetOptions(name);
-      presetStatus.textContent =
-        outcome.kind === "ADDED" ? "已保存方案“" + name + "”。" : "已更新方案“" + name + "”。";
+      return changePreset(name, hygienePresetFilters(filters));
     });
-    presetDelete.addEventListener("click", async () => {
-      const name = presetSelect.value;
-      if (name === "") return;
-      const outcome = await withHygienePresetsLock(owner.uid, async () => {
-        const latest = loadHygienePresets(owner.uid);
-        const next = latest.filter((preset) => preset.name !== name);
-        if (!saveHygienePresets(owner.uid, next)) return { ok: false, latest };
-        return { ok: true, latest: next };
-      });
-      if (outcome === null) {
-        presetStatus.textContent = "暂时无法安全地删除方案，请稍后重试。";
-        return;
-      }
-      presets = outcome.latest;
-      renderPresetOptions("");
-      presetStatus.textContent = outcome.ok
-        ? "已删除方案“" + name + "”。当前筛选条件没有变化。"
-        : "方案未能删除。";
-    });
+    presetDelete.addEventListener("click", () => changePreset(presetSelect.value, null));
 
     filterInputs = [
       mode,
@@ -3059,20 +3233,20 @@
       if (typeof prevDismissHandler === "function") prevDismissHandler();
     };
     for (const input of filterInputs) {
-      input.addEventListener("change", () => {
+      const composing = input.tagName === "INPUT" && input.type !== "checkbox"
+        ? onCommittedInput(input, () => {
+            clearPendingFilterInput();
+            filterInputTimer = setTimeout(() => {
+              filterInputTimer = null;
+              if (body.isConnected !== false) renderResults(true);
+            }, 160);
+          }, clearPendingFilterInput)
+        : null;
+      input.addEventListener("change", (event) => {
+        if (event.isComposing || composing?.()) return;
         clearPendingFilterInput();
         renderResults(true);
       });
-      if (input.tagName === "INPUT" && input.type !== "checkbox") {
-        input.addEventListener("input", () => {
-          clearPendingFilterInput();
-          filterInputTimer = setTimeout(() => {
-            filterInputTimer = null;
-            if (body.isConnected === false) return;
-            renderResults(true);
-          }, 160);
-        });
-      }
     }
     // Disabled together with the filters while a batch runs, but they are not
     // filters themselves and must not trigger a re-filter on their own.
@@ -3085,12 +3259,21 @@
       removalLogButton
     );
     captureHygieneViewState = () => {
+      // Browsers expose incomplete numbers (e.g. "-") as an empty value.
+      // Rebuilding the form would silently turn them into unlimited filters.
+      const unfinished = filterInputs.find((input) => input.type === "number" && input.validity?.badInput);
+      if (unfinished) {
+        filtersExpanded = true;
+        renderResults(true);
+        unfinished.focus();
+        return null;
+      }
       flushPendingFilterInput();
       return {
         ownerUid: owner.uid,
-        snapshotCapturedAt: snapshot.capturedAt,
-        removalResults: { successfullyRemovedUids, uncertainRemovalUids, messages: removalMessages },
-        filters: hygienePresetFilters(readFilters()),
+        snapshotToken: JSON.stringify(snapshot),
+        removalResults: { successfullyRemovedUids, messages: removalMessages },
+        filters: readFilters(),
         sort: sortSelect.value,
         page: currentPage,
         scrollTop: Number(body.scrollTop) || 0,
@@ -3100,7 +3283,9 @@
     };
     if (restoredView !== null) {
       if (isPlainObject(restoredView.filters)) {
-        applyFilters(normalizeHygieneFilters(restoredView.filters));
+        // These are the same tab's input values, including any errors that
+        // must still prevent removal when returning from the log.
+        applyFilters(restoredView.filters);
       }
       if (
         typeof restoredView.sort === "string" &&
@@ -3116,11 +3301,11 @@
       ) {
         currentPage = Math.floor(restoredView.page);
       }
-      if (Array.isArray(restoredView.selectedUids)) {
+      if (sameSnapshot && Array.isArray(restoredView.selectedUids)) {
         for (const uid of restoredView.selectedUids) {
           if (
             normalizeStableUid(uid) === uid &&
-            !hiddenRemovedUids.has(uid) &&
+            !successfullyRemovedUids.has(uid) &&
             selectedUids.size < FOLLOWER_BATCH_MAX_SELECTION
           ) {
             selectedUids.add(uid);
@@ -3128,12 +3313,6 @@
         }
       }
       renderResults(false);
-      // Drop any restored selections that no longer match the current filter set.
-      const matchedSet = new Set(currentMatches.map((match) => match.record.uid));
-      for (const uid of [...selectedUids]) {
-        if (!matchedSet.has(uid)) selectedUids.delete(uid);
-      }
-      renderSelectionToolbar();
       if (
         typeof restoredView.scrollTop === "number" &&
         Number.isFinite(restoredView.scrollTop) &&

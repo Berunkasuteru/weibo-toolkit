@@ -14,10 +14,13 @@
   let feedFriendNotes = null;
   // { ownerUid, subjectUid, editor, root, notice, entry, onKeydown, ... }
   let feedFriendNoteCard = null;
+  const suspendedFeedDrafts = new Map();
 
   function anyFriendNoteEditorHasUnsavedChanges() {
     return Boolean(
       panelHoldsUnsavedNote() ||
+        [...suspendedProfileDrafts.values(), ...suspendedFeedDrafts.values()]
+          .some((view) => view.editor.hasUnsavedChanges()) ||
         (profileFriendNotesContext !== null &&
           profileFriendNotesContext.editor &&
           profileFriendNotesContext.editor.hasUnsavedChanges()) ||
@@ -205,8 +208,16 @@
       teardownFeedFriendNotes();
       return false;
     }
-    if (feedFriendNotes !== null && feedFriendNotes.ownerUid !== owner.uid) {
+    if (
+      (feedFriendNotes !== null && feedFriendNotes.ownerUid !== owner.uid) ||
+      (feedFriendNoteCard !== null && feedFriendNoteCard.ownerUid !== owner.uid)
+    ) {
       teardownFeedFriendNotes();
+    }
+    const draft = suspendedFeedDrafts.get(owner.uid);
+    if (draft && !feedFriendNoteCard) {
+      suspendedFeedDrafts.delete(owner.uid);
+      if (draft.editor.hasUnsavedChanges()) mountFeedFriendNoteCard(draft);
     }
     if (feedFriendNotes === null) {
       feedFriendNotes = {
@@ -385,7 +396,14 @@
   // Toolkit node, the open card and its listeners.
   function teardownFeedFriendNotes() {
     clearFeedFriendNoteEntries();
-    closeFeedFriendNoteCard(false);
+    // Removing the entry already docked its draft. Keep it accessible on
+    // the new route, but detach the whole card if the owner has changed.
+    const card = feedFriendNoteCard;
+    if (card && !card.editor.hasUnsavedChanges()) closeFeedFriendNoteCard(false);
+    else if (card && !isCurrentOwner(card.ownerUid)) {
+      suspendedFeedDrafts.set(card.ownerUid, card);
+      closeFeedFriendNoteCard(false);
+    }
     feedFriendNotes = null;
   }
 
@@ -469,9 +487,10 @@
   // position changes; all of those listeners exist only while a card is open.
   // An anchored card follows its entry. A card that has lost its entry is
   // docked to the viewport instead, so its controls can never scroll away.
-  function positionFeedFriendNoteCard() {
+  function positionFeedFriendNoteCard(event) {
     const card = feedFriendNoteCard;
     if (card === null || typeof window === "undefined") return;
+    if (event?.type === "scroll" && event.target?.nodeType === 1 && card.root.contains(event.target)) return;
     const viewport = {
       width: Number(window.innerWidth) || 0,
       height: Number(window.innerHeight) || 0,
@@ -703,11 +722,14 @@
           panelRoot !== null ||
           !event ||
           event.defaultPrevented ||
+          !root.contains(document.activeElement) ||
           isFriendNoteImeKeyEvent(event)
         ) {
           return;
         }
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && !isTextEntryElement(event.target)) {
+          event.preventDefault();
+          event.stopPropagation?.();
           requestCloseFeedFriendNoteCard(true);
           return;
         }
@@ -738,9 +760,16 @@
       }
     });
 
+    mountFeedFriendNoteCard(card);
+    // New and existing records both open in view mode.
+    focusFriendNoteControl(root);
+  }
+
+  function mountFeedFriendNoteCard(card) {
+    const { root, entry } = card;
     feedFriendNoteCard = card;
     document.body.append(root);
-    entry.button.setAttribute("aria-expanded", "true");
+    if (entry) entry.button.setAttribute("aria-expanded", "true");
     positionFeedFriendNoteCard();
     if (typeof document.addEventListener === "function") {
       document.addEventListener("keydown", card.onKeydown);
@@ -762,11 +791,5 @@
       card.resizeObserver = new ResizeObserver(positionFeedFriendNoteCard);
       card.resizeObserver.observe(root);
     }
-    // An existing note opens as a dialog; a new one opens straight into its
-    // form, whose note field can only take focus now that it is in the page.
-    focusFriendNoteControl(
-      editor.isEditing() && typeof root.querySelector === "function"
-        ? root.querySelector(".wfr-note-textarea") || root
-        : root
-    );
+    syncBeforeUnloadGuard();
   }

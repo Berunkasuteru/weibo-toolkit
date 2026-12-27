@@ -363,7 +363,7 @@
         view.scrollTop = 0;
         renderList();
       });
-      search.addEventListener("input", () => {
+      onCommittedInput(search, () => {
         view.query = String(search.value || "");
         view.shown = FRIEND_NOTES_PAGE_SIZE;
         view.scrollTop = 0;
@@ -393,8 +393,13 @@
     syncLauncherAccessibleName();
   }
 
-  function setLauncherStatus(text, resetAfterMilliseconds) {
+  function setLauncherStatus(text, resetAfterMilliseconds, ownerUid = null) {
     if (!launcherButton) return;
+    if (ownerUid !== null && !isCurrentOwner(ownerUid)) {
+      if (launcherStatusOwnerUid === ownerUid) setLauncherStatus(LAUNCHER_LABEL);
+      return;
+    }
+    launcherStatusOwnerUid = ownerUid;
     if (launcherStatusTimer !== null) {
       clearTimeout(launcherStatusTimer);
       launcherStatusTimer = null;
@@ -403,6 +408,7 @@
     if (typeof resetAfterMilliseconds === "number") {
       launcherStatusTimer = setTimeout(() => {
         setLauncherLabel(LAUNCHER_LABEL);
+        launcherStatusOwnerUid = null;
         launcherStatusTimer = null;
       }, resetAfterMilliseconds);
     }
@@ -433,21 +439,32 @@
 
   function pageLockManager() {
     try {
-      if (
-        typeof unsafeWindow !== "undefined" &&
-        unsafeWindow.navigator &&
-        unsafeWindow.navigator.locks &&
-        typeof unsafeWindow.navigator.locks.request === "function"
-      ) {
-        return unsafeWindow.navigator.locks;
+      const locks = typeof unsafeWindow !== "undefined" && unsafeWindow?.navigator?.locks;
+      if (typeof locks?.request === "function") return locks;
+    } catch (_) {
+      // Some userscript wrappers do not expose the page's navigator.
+    }
+    try {
+      if (typeof window !== "undefined" && window.location?.origin === location.origin) {
+        const locks = window.navigator?.locks;
+        if (typeof locks?.request === "function") return locks;
       }
     } catch (_) {
-      // Automatic scanning fails safe when the page-realm LockManager is unavailable.
+      // A missing same-origin lock manager must still block writes.
     }
     return null;
   }
 
+  function automaticUpdateStatus(label, result, outcomeSaved) {
+    const notice = result.failureKind === "ACCOUNT_CHANGED_DURING_SCAN" ||
+      result.failureKind === "SESSION_UNVERIFIED"
+      ? AUTOMATIC_OUTCOME_REASON_LABELS[result.failureKind]
+      : label + (result.ok ? "自动更新完成" : "自动更新失败");
+    return outcomeSaved ? notice : notice + "，结果记录未保存";
+  }
+
   async function checkAutomaticUpdate() {
+    if (anyRelationshipTaskBusy()) return { ok: true, eligible: false, reason: "UPDATE_ALREADY_RUNNING" };
     const uidResult = determineCurrentUid();
     if (!uidResult.ok) return uidResult;
     const preliminary = evaluateAutomaticUpdateEligibility(
@@ -464,7 +481,7 @@
     try {
       return await lockManager.request.call(
         lockManager,
-        `weibo-toolkit-friend-radar-auto-${uidResult.uid}`,
+        relationshipTaskLockName(uidResult.uid),
         { mode: "exclusive", ifAvailable: true },
         async (lock) => {
           if (lock === null) {
@@ -490,24 +507,19 @@
           }
 
           updateRunning = true;
-          setLauncherStatus("关系雷达正在自动更新…");
-          refreshOpenToolkitHome();
+          automaticUpdateOwnerUid = uidResult.uid;
           let result;
           // An outcome is only ever written for an attempt the storage layer
           // actually accepted, so a rejected attempt cannot leave an orphan
           // result behind for a run that never happened.
           let attemptedAt = null;
-          let attemptRecorded = false;
           try {
+            setLauncherStatus("关系雷达正在自动更新…", null, uidResult.uid);
+            refreshOpenToolkitHome();
             result = await performUpdate(null, () => {
               const candidate = new Date().toISOString();
-              const saved = saveLastAutomaticAttempt(
-                uidResult.uid,
-                candidate
-              );
-              if (!saved.ok) return saved;
-              attemptedAt = candidate;
-              attemptRecorded = true;
+              const saved = saveLastAutomaticAttempt(uidResult.uid, candidate);
+              if (saved.ok) attemptedAt = candidate;
               return saved;
             });
           } catch (error) {
@@ -518,11 +530,12 @@
             };
           } finally {
             updateRunning = false;
+            automaticUpdateOwnerUid = null;
           }
           // Outcome metadata is advisory: a failed record never downgrades the
           // durable scan result, but it must not be reported as a clean run.
           const outcomeRecorded =
-            !attemptRecorded ||
+            attemptedAt === null ||
             saveAutomaticOutcome(
               AUTO_OUTCOME_PREFIX,
               uidResult.uid,
@@ -530,14 +543,9 @@
               result
             ).ok;
           setLauncherStatus(
-            result.ok
-              ? outcomeRecorded
-                ? "关系雷达自动更新完成"
-                : "关系雷达自动更新完成，但结果记录未保存"
-              : outcomeRecorded
-                ? "关系雷达自动更新失败"
-                : "关系雷达自动更新失败，且结果记录未保存",
-            AUTO_STATUS_DURATION_MS
+            automaticUpdateStatus("关系雷达", result, outcomeRecorded),
+            AUTO_STATUS_DURATION_MS,
+            uidResult.uid
           );
           refreshUnreadBadge();
           refreshOpenToolkitHome();
@@ -555,6 +563,7 @@
   }
 
   async function checkAutomaticFollowerUpdate() {
+    if (anyRelationshipTaskBusy()) return { ok: true, eligible: false, reason: "UPDATE_ALREADY_RUNNING" };
     const uidResult = determineCurrentUid();
     if (!uidResult.ok) return uidResult;
     const preliminary = evaluateFollowerAutomaticUpdateEligibility(
@@ -570,7 +579,7 @@
     try {
       return await lockManager.request.call(
         lockManager,
-        "weibo-toolkit-friend-radar-auto-" + uidResult.uid,
+        relationshipTaskLockName(uidResult.uid),
         { mode: "exclusive", ifAvailable: true },
         async (lock) => {
           if (lock === null) {
@@ -598,23 +607,21 @@
               failureKind: "ACCOUNT_CHANGED_DURING_SCAN",
             };
           }
-          const attemptedAt = new Date().toISOString();
-          const attemptSaved = saveFollowerLastAutomaticAttempt(
-            uidResult.uid,
-            attemptedAt
-          );
-          if (!attemptSaved.ok) return attemptSaved;
-
+          let attemptedAt = null;
           followerUpdateRunning = true;
-          setLauncherStatus("粉丝快照正在自动更新…");
-          refreshOpenToolkitHome();
+          automaticUpdateOwnerUid = uidResult.uid;
           let result;
           try {
-            result = await performFollowerUpdate(
-              null,
-              () => false,
-              { automatic: true }
-            );
+            setLauncherStatus("粉丝快照正在自动更新…", null, uidResult.uid);
+            refreshOpenToolkitHome();
+            result = await performFollowerUpdate(null, null, {
+              beforeFirstRequest() {
+                const candidate = new Date().toISOString();
+                const saved = saveFollowerLastAutomaticAttempt(uidResult.uid, candidate);
+                if (saved.ok) attemptedAt = candidate;
+                return saved;
+              },
+            });
           } catch (error) {
             result = {
               ok: false,
@@ -623,26 +630,20 @@
             };
           } finally {
             followerUpdateRunning = false;
+            automaticUpdateOwnerUid = null;
           }
-          // The attempt above is only reached once it is durably recorded, so
-          // this outcome always belongs to a real attempt; only its own
-          // persistence can fail, and that stays visible without changing the
-          // durable scan result.
-          const outcomeSaved = saveAutomaticOutcome(
+          // No attempt or outcome belongs to this account if the session
+          // check failed before the first list request.
+          const outcomeSaved = attemptedAt === null || saveAutomaticOutcome(
             FOLLOWER_AUTO_OUTCOME_PREFIX,
             uidResult.uid,
             attemptedAt,
             result
-          );
+          ).ok;
           setLauncherStatus(
-            result.ok
-              ? outcomeSaved.ok
-                ? "粉丝快照自动更新完成"
-                : "粉丝快照自动更新完成，但结果记录未保存"
-              : outcomeSaved.ok
-                ? "粉丝快照自动更新失败"
-                : "粉丝快照自动更新失败，且结果记录未保存",
-            AUTO_STATUS_DURATION_MS
+            automaticUpdateStatus("粉丝快照", result, outcomeSaved),
+            AUTO_STATUS_DURATION_MS,
+            uidResult.uid
           );
           refreshOpenToolkitHome();
           return result;
@@ -681,48 +682,24 @@
       return;
     }
     const interval = loadAutoInterval(uidResult.uid);
-    if (!interval.ok) {
-      showFailure("自动更新设置", interval);
-      return;
-    }
     // The snapshot states only feed the read-only lines below. When one cannot
     // be read, its section says so and the settings (and the appearance
     // control) stay reachable.
     const loaded = loadState(uidResult.uid);
     const lastAttempt = loadLastAutomaticAttempt(uidResult.uid);
-    if (!lastAttempt.ok) {
-      showFailure("自动更新设置", lastAttempt);
-      return;
-    }
     const lastOutcome = loadAutomaticOutcome(
       AUTO_OUTCOME_PREFIX,
       uidResult.uid
     );
-    if (!lastOutcome.ok) {
-      showFailure("自动更新设置", lastOutcome);
-      return;
-    }
     const followerInterval = loadFollowerAutoInterval(uidResult.uid);
-    if (!followerInterval.ok) {
-      showFailure("自动更新设置", followerInterval);
-      return;
-    }
     const followerState = loadFollowerState(uidResult.uid);
     const followerLastAttempt = loadFollowerLastAutomaticAttempt(
       uidResult.uid
     );
-    if (!followerLastAttempt.ok) {
-      showFailure("自动更新设置", followerLastAttempt);
-      return;
-    }
     const followerLastOutcome = loadAutomaticOutcome(
       FOLLOWER_AUTO_OUTCOME_PREFIX,
       uidResult.uid
     );
-    if (!followerLastOutcome.ok) {
-      showFailure("自动更新设置", followerLastOutcome);
-      return;
-    }
 
     const body = showPanel("自动更新与外观", true);
     if (notice) body.append(createElement("p", notice, "wfr-success"));
@@ -737,17 +714,23 @@
       } else if (config.stateLoaded.state.latestSnapshot === null) {
         body.append(createElement("p", config.emptySnapshotHint, "wfr-muted"));
       }
-      let currentHours = config.initialHours;
+      let currentHours = config.interval.ok ? config.interval.value : null;
       const label = createElement("label", "自动更新间隔：", "wfr-row");
       const select = createElement("select", null, "wfr-select");
       select.setAttribute("aria-label", config.selectLabel);
+      if (!config.interval.ok) {
+        const unavailable = createElement("option", "间隔无法读取");
+        unavailable.value = "";
+        select.append(unavailable);
+        select.disabled = true;
+      }
       for (const [hours, text] of AUTO_INTERVAL_CHOICES) {
         const option = createElement("option", text);
         option.value = String(hours);
         option.selected = hours === currentHours;
         select.append(option);
       }
-      select.value = String(currentHours);
+      select.value = currentHours === null ? "" : String(currentHours);
       label.append(select);
       body.append(label);
       addLine(
@@ -762,15 +745,14 @@
       addLine(
         body,
         "上次自动尝试",
-        config.lastAttempt === null ? "—" : formatTime(config.lastAttempt)
+        !config.lastAttempt.ok ? "无法读取" : config.lastAttempt.value === null ? "—" : formatTime(config.lastAttempt.value)
       );
       addLine(
         body,
         "上次自动结果",
-        describeAutomaticOutcomeForAttempt(
-          config.lastAttempt,
-          config.lastOutcome
-        )
+        config.lastAttempt.ok && config.lastOutcome.ok
+          ? describeAutomaticOutcomeForAttempt(config.lastAttempt.value, config.lastOutcome.value)
+          : "无法读取"
       );
       if (config.extraHint) {
         body.append(createElement("p", config.extraHint, "wfr-muted"));
@@ -779,6 +761,7 @@
       statusNode.setAttribute("role", "status");
       statusNode.setAttribute("aria-live", "polite");
       select.addEventListener("change", () => {
+        if (!config.interval.ok) return;
         const currentUid = determineCurrentUid();
         if (!currentUid.ok || currentUid.uid !== uidResult.uid) {
           select.value = String(currentHours);
@@ -799,10 +782,12 @@
         const saved = config.save(uidResult.uid, selectedHours);
         if (!saved.ok) {
           select.value = String(currentHours);
-          showFailure("自动更新设置", saved);
+          statusNode.className = "wfr-error wfr-browse-status";
+          statusNode.textContent = "未能确认自动更新间隔已保存，请重新打开设置核对。";
           return;
         }
         currentHours = selectedHours;
+        statusNode.className = "wfr-success wfr-browse-status";
         statusNode.textContent = config.savedNotice;
       });
       body.append(statusNode);
@@ -815,9 +800,9 @@
       unreadableText: "关系雷达本地数据无法读取。",
       emptySnapshotHint:
         "请先手动完成一次关系雷达更新，自动更新不会保存首次快照。",
-      initialHours: interval.value,
-      lastAttempt: lastAttempt.value,
-      lastOutcome: lastOutcome.value,
+      interval,
+      lastAttempt,
+      lastOutcome,
       invalidReason: "AUTO_INTERVAL_INVALID",
       save: saveAutoInterval,
       savedNotice: "关系雷达自动更新间隔已保存。",
@@ -830,9 +815,9 @@
       unreadableText: "粉丝快照本地状态无法读取。",
       emptySnapshotHint:
         "首次到期的自动更新会保存首次粉丝快照，不会生成历史变化事件。",
-      initialHours: followerInterval.value,
-      lastAttempt: followerLastAttempt.value,
-      lastOutcome: followerLastOutcome.value,
+      interval: followerInterval,
+      lastAttempt: followerLastAttempt,
+      lastOutcome: followerLastOutcome,
       extraHint: "首次启用建议选择每 72 小时。",
       invalidReason: "FOLLOWER_AUTO_INTERVAL_INVALID",
       save: saveFollowerAutoInterval,

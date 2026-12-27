@@ -155,14 +155,20 @@
       }
       const fresh = loadState(ownerUid);
       if (!fresh.ok) return fresh;
+      // A restore in another tab can replace the event list while this
+      // view is open. Never report a missing event as successfully marked.
+      const matching = fresh.state.events.filter((entry) => eventIds.has(entry.id));
+      if (matching.length !== eventIds.size) return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
+      if (matching.every((entry) => entry.read)) return fresh;
       const nextState = markEventsReadByIds(fresh.state, eventIds);
-      const written = persistState(ownerUid, nextState);
+      const written = persistState(ownerUid, nextState, fresh.raw);
       if (!written.ok) return written;
       return { ok: true, state: nextState };
     });
   }
 
   function renderEvents(ownerUid, state, notice, initialQueryOrView = "") {
+    if (!isCurrentOwner(ownerUid)) return showToolkitHome();
     const rawView = isPlainObject(initialQueryOrView) ? initialQueryOrView : {};
     const view =
       typeof initialQueryOrView === "string"
@@ -193,7 +199,11 @@
                 : 0,
           };
     const body = showPanel("关系事件", true);
-    if (notice) body.append(createElement("p", notice, "wfr-success"));
+    if (notice) {
+      const message = createElement("p", notice, "wfr-success");
+      message.setAttribute("role", "status");
+      body.append(message);
+    }
     // Opening the list only reflects read state; it never changes it.
     const unread = countUnreadEvents(state.events);
     showUnreadBadge(unread);
@@ -221,6 +231,7 @@
         if (saved.ok) refreshUnreadBadge();
         return;
       }
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
       if (!saved.ok) {
         showFailure("标记失败", saved, captureReturnToEvents());
         return;
@@ -299,13 +310,11 @@
     const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
     const captureReturnToEvents = () => {
       const savedView = captureSavedView();
-      return () => {
-        const current = determineCurrentUid();
-        if (!current.ok || current.uid !== ownerUid) return showToolkitHome();
+      return ownerBackAction(ownerUid, () => {
         const fresh = loadState(ownerUid);
         if (!fresh.ok) return showFailure("读取关系事件失败", fresh, true);
         renderEvents(ownerUid, fresh.state, null, savedView);
-      };
+      });
     };
 
     let groupList = [];
@@ -354,7 +363,7 @@
       groupList = [...groups.values()];
       const unreadMatching = countUnreadEvents(matching);
       markButton.disabled = unreadMatching === 0;
-      markButton.textContent = (search.value || typeSelect.value !== "ALL" || unreadInput.checked)
+      markButton.textContent = (search.value.trim() || typeSelect.value !== "ALL" || unreadInput.checked)
         ? `将匹配的 ${unreadMatching} 条标为已读`
         : `全部 ${unreadMatching} 条标为已读`;
       for (const { button, label } of exportButtons) {
@@ -384,7 +393,7 @@
       renderMore(initialLimit);
     }
 
-    search.addEventListener("input", () => renderList());
+    onCommittedInput(search, () => renderList());
     typeSelect.addEventListener("change", () => renderList());
     unreadInput.addEventListener("change", () => renderList());
     bindLoadMore(moreButton, list, renderMore, "button");
@@ -481,11 +490,12 @@
   }
 
   function showEventDetail(ownerUid, state, event, onBack) {
+    if (!isCurrentOwner(ownerUid)) return showToolkitHome();
     const backToEvents =
       typeof onBack === "function"
         ? onBack
-        : () => renderEvents(ownerUid, state, null);
-    const body = showPanel("事件详情", backToEvents);
+        : () => viewEvents();
+    const body = showPanel("事件详情", ownerBackAction(ownerUid, backToEvents));
     body.append(
       createElement("h3", EVENT_LABELS[event.type] || event.type)
     );
@@ -521,10 +531,10 @@
     timelineButton.type = "button";
     const reopenDetail = () => {
       const fresh = loadState(ownerUid);
-      const latestState = fresh.ok ? fresh.state : state;
-      const latestEvent =
-        latestState.events.find((entry) => entry.id === event.id) || event;
-      showEventDetail(ownerUid, latestState, latestEvent, backToEvents);
+      if (!fresh.ok) return showFailure("读取关系事件失败", fresh, backToEvents);
+      const latestEvent = fresh.state.events.find((entry) => entry.id === event.id);
+      if (!latestEvent) return backToEvents();
+      showEventDetail(ownerUid, fresh.state, latestEvent, backToEvents);
     };
     timelineButton.addEventListener("click", () =>
       showTimeline(ownerUid, state, event.subjectUid, reopenDetail)
@@ -540,15 +550,13 @@
           if (saved.ok) refreshUnreadBadge();
           return;
         }
+        if (!isCurrentOwner(ownerUid)) return showToolkitHome();
         if (!saved.ok) {
-          showFailure("标记失败", saved);
+          showFailure("标记失败", saved, backToEvents);
           return;
         }
-        const updated =
-          saved.state.events.find((entry) => entry.id === event.id) || {
-            ...event,
-            read: true,
-          };
+        showUnreadBadgeForState(saved.state);
+        const updated = saved.state.events.find((entry) => entry.id === event.id);
         showEventDetail(ownerUid, saved.state, updated, backToEvents);
       });
       actions.append(readButton);
@@ -571,14 +579,15 @@
   }
 
   function showTimeline(ownerUid, state, subjectUid, onBack) {
+    if (!isCurrentOwner(ownerUid)) return showToolkitHome();
     const history = eventsForSubject(state.events, subjectUid);
     const backAction =
       typeof onBack === "function"
         ? onBack
-        : () => renderEvents(ownerUid, state, null);
+        : () => viewEvents();
     const body = showPanel(
       `${bestDisplayName(state, subjectUid)} · 关系时间线`,
-      backAction
+      ownerBackAction(ownerUid, backAction)
     );
     addLine(body, "UID", subjectUid);
     addLine(body, "历史事件", history.length);
@@ -593,9 +602,11 @@
       );
       noteButton.type = "button";
       noteButton.addEventListener("click", () =>
-        showFriendNoteDetail(ownerUid, subjectUid, null, () =>
-          showTimeline(ownerUid, state, subjectUid, backAction)
-        )
+        showFriendNoteDetail(ownerUid, subjectUid, null, () => {
+          const fresh = loadState(ownerUid);
+          if (!fresh.ok) return showFailure("读取关系事件失败", fresh, ownerBackAction(ownerUid, backAction));
+          showTimeline(ownerUid, fresh.state, subjectUid, backAction);
+        })
       );
       actions.append(noteButton);
     }
