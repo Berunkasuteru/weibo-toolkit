@@ -548,10 +548,10 @@
     const style = document.createElement("style");
     style.id = "wfr-pm-export-style";
     style.textContent = `
-      .wfr-pm-export-root { color-scheme: light; --wfr-pm-bg: #faf9f6; --wfr-pm-text: #1f2328; --wfr-pm-border: #dcdad2; --wfr-pm-hover-bg: #f0eee8; --wfr-pm-accent: #3d6b5e; --wfr-pm-muted: #656963; position: absolute; top: 10px; right: 58px; z-index: 20; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; max-width: min(520px, calc(100% - 68px)); font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", system-ui, sans-serif; }
-      .wfr-pm-export-root.wfr-theme-dark { color-scheme: dark; --wfr-pm-bg: #1e2022; --wfr-pm-text: #e6e8eb; --wfr-pm-border: #383c40; --wfr-pm-hover-bg: #292d30; --wfr-pm-accent: #68a694; --wfr-pm-muted: #9aa0a6; }
+      .wfr-pm-export-root { color-scheme: light; --wfr-pm-bg: #ffffff; --wfr-pm-text: #223041; --wfr-pm-border: #d5dce4; --wfr-pm-hover-bg: #f1f5f8; --wfr-pm-accent: #265a80; --wfr-pm-muted: #5b6776; position: absolute; top: 10px; right: 58px; z-index: 20; display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; max-width: min(520px, calc(100% - 68px)); font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", system-ui, sans-serif; }
+      .wfr-pm-export-root.wfr-theme-dark { color-scheme: dark; --wfr-pm-bg: #17202a; --wfr-pm-text: #e5eaf0; --wfr-pm-border: #34414f; --wfr-pm-hover-bg: #212c38; --wfr-pm-accent: #8fc0e4; --wfr-pm-muted: #97a4b3; }
       @media (prefers-color-scheme: dark) {
-        .wfr-pm-export-root.wfr-theme-system { color-scheme: dark; --wfr-pm-bg: #1e2022; --wfr-pm-text: #e6e8eb; --wfr-pm-border: #383c40; --wfr-pm-hover-bg: #292d30; --wfr-pm-accent: #68a694; --wfr-pm-muted: #9aa0a6; }
+        .wfr-pm-export-root.wfr-theme-system { color-scheme: dark; --wfr-pm-bg: #17202a; --wfr-pm-text: #e5eaf0; --wfr-pm-border: #34414f; --wfr-pm-hover-bg: #212c38; --wfr-pm-accent: #8fc0e4; --wfr-pm-muted: #97a4b3; }
       }
       .wfr-pm-export-button, .wfr-pm-export-choice { appearance: none; border: 1px solid var(--wfr-pm-border); border-radius: 8px; background: var(--wfr-pm-bg); color: var(--wfr-pm-text); font: inherit; font-weight: 500; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
       .wfr-pm-export-button { padding: 5px 6px; white-space: nowrap; flex: none; }

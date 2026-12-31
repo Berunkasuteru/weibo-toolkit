@@ -15,7 +15,7 @@ const {
 
 const NAMES = [
   "ensureProfileFriendNotes", "findProfileExtrasInsertionPoint",
-  "rebuildProfileFriendNotes", "shouldProtectPageUnload", "openProfileNicknamePopover",
+  "rebuildProfileFriendNotes", "refreshActiveProfile", "shouldProtectPageUnload", "openProfileNicknamePopover",
   "showFriendNotesManager", "deriveFriendNoteEntries",
   "showFriendNoteDetail",
   "buildFriendNoteEditor",
@@ -122,6 +122,465 @@ async function independentAutoSettings() {
       browser.storage.delete(key);
     }
   }
+}
+
+async function personHistoryAndSearch() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const tab = openTab(browser, NAMES, { ownerUid: OWNER, context: { document, MutationObserver } });
+  const root = document.body;
+  const base = { schemaVersion: 1, ownerUid: OWNER };
+  const sameName = [LAN, OTHER].map((uid) => ({
+    uid, screenName: "同名", following: true, followsMe: uid === LAN, remark: null,
+  }));
+  const radar = { ...base, latestSnapshot: {
+    capturedAt: T, reportedTotal: 2, visibleCount: 2, unresolvedRelationCount: 0, records: sameName,
+  }, events: [{
+    id: "same-id", type: "SCREEN_NAME_CHANGED", subjectUid: LAN, displayName: "同名",
+    detectedAt: "2026-09-01T09:00:00+08:00", read: false,
+    previous: { screenName: "海边Lan" }, current: { screenName: "同名" },
+  }] };
+  const fans = { ...base, latestSnapshot: null, events: [LAN, OTHER].map((uid, i) => ({
+    id: i ? "other" : "same-id", uid, displayName: "同名",
+    observedAt: "2026-09-01T02:00:00Z", type: "VISIBLE_FOLLOWER_ADDED",
+  })) };
+  tab.product.showToolkitHome();
+  assert(root.textContent.includes("首次") && findButton(root, "一键全部更新"), "home guides the first scan");
+  browser.storage.set(radarKey(OWNER), JSON.stringify(radar));
+  browser.storage.set(followerKey(OWNER), JSON.stringify(fans));
+  const attempt = "2026-09-02T08:00:00.000Z";
+  browser.storage.set("weiboToolkit.friendRadar.autoAttempt.v1." + OWNER, attempt);
+  const outcomeKey = "weiboToolkit.friendRadar.autoOutcome.v1." + OWNER;
+  const failure = { outcome: "FAILURE", failureKind: "NETWORK_ERROR", attemptedAt: T };
+  browser.storage.set(outcomeKey, failure);
+  tab.product.showToolkitHome();
+  assert(!root.textContent.includes("自动更新失败"), "unpaired metadata does not supply a failure on home");
+  browser.storage.set(outcomeKey, { ...failure, attemptedAt: attempt });
+  tab.product.showToolkitHome();
+  assert(root.textContent.includes("自动更新失败"), "a newer paired automatic failure is visible on its own module");
+  tab.product.renderEvents(OWNER, radar);
+  const searchEvents = root.querySelector(".wfr-search");
+  await searchEvents.dispatch("compositionstart");
+  searchEvents.value = "无相关记录";
+  await searchEvents.dispatch("compositionend");
+  await findButton(root, "重置筛选").click();
+  assert(root.querySelector("article"), "reset restores the unfiltered event");
+  searchEvents.value = "无相关记录";
+  await searchEvents.dispatch("input", { inputType: "insertFromPaste" });
+  assert(!root.querySelector("article") && findButton(root, "将匹配的 0 条标为已读").disabled &&
+    findButton(root, "导出当前 0 条（CSV）").disabled, "pasting a reset IME query cannot expose unrelated bulk actions");
+  tab.product.showFriendNoteDetail(OWNER, OTHER);
+  await findButton(root, "关系时间线（1 条事件）").click();
+  assert(root.textContent.includes("同名 · 关系时间线") && root.textContent.includes("新增到API可见粉丝") &&
+    !root.textContent.includes("海边Lan"), "a follower-only event survives and a namesake stays separate");
+  for (const open of [
+    () => tab.product.showRelationshipOverview(),
+    () => tab.product.renderFollowerEvents(OWNER, fans),
+    () => tab.product.renderEvents(OWNER, radar),
+  ]) {
+    open();
+    const search = root.querySelector(".wfr-search");
+    search.value = "海边lan";
+    await search.dispatch("input");
+    assert(root.querySelectorAll("article").length === 1 &&
+      root.querySelector("article").textContent.includes("海边Lan"), "old name identifies its UID and explains the hit");
+    const timeline = "关系时间线（2 条事件）";
+    await findButton(root, timeline).click();
+    const rows = root.querySelectorAll(".wfr-history-entry");
+    assert(rows.length === 2 && rows[0].textContent.includes("粉丝变化") &&
+      rows[1].textContent.includes("海边Lan → 同名"), "same ID in different sources stays distinct and sorts by instant");
+    await findButton(root, "← 返回").click();
+    assert(root.querySelector(".wfr-search").value === "海边lan" &&
+      document.activeElement === findButton(root, timeline), "history returns to the same filtered account and action");
+    tab.ownerUid = OTHER;
+    const staleSearch = root.querySelector(".wfr-search");
+    staleSearch.value = "";
+    await staleSearch.dispatch("input");
+    assert(root.querySelector(".wfr-home") && !root.querySelector("article"),
+      "changing a filter cannot reveal a previous owner's hidden rows");
+    tab.ownerUid = OWNER;
+  }
+  tab.product.showFriendNoteDetail(OWNER, LAN);
+  const stale = findButton(root, "关系时间线（2 条事件）");
+  tab.ownerUid = OTHER;
+  await stale.click();
+  assert(root.querySelector(".wfr-home") && !root.textContent.includes("海边Lan"), "history never crosses owners");
+  tab.ownerUid = OWNER;
+  browser.storage.set(followerKey(OWNER), "corrupt");
+  tab.product.showFriendNoteDetail(OWNER, OTHER);
+  assert(root.textContent.includes("无法读取") && !root.textContent.includes("尚未在关系雷达"),
+    "missing evidence cannot be presented as an empty history");
+  assert(!browser.fetchCalls && !browser.writes.length, "browsing and searching history are local and read-only");
+  const many = Array.from({ length: 22 }, (_, index) => ({
+    ...fans.events[0], id: String(index), observedAt: new Date(Date.parse(T) + index * 1000).toISOString(),
+  }));
+  browser.storage.set(followerKey(OWNER), JSON.stringify({ ...fans, events: many }));
+  tab.product.showFriendNoteDetail(OWNER, LAN);
+  await findButton(root, "关系时间线（23 条事件）").click();
+  assert(root.querySelectorAll(".wfr-history-entry").length === 20, "history initially limits its rendered entries");
+  await findButton(root, "加载更多（还有 3 条）").click();
+  const rows = root.querySelectorAll(".wfr-history-entry");
+  assert(rows.length === 23 && rows[20].contains(document.activeElement),
+    "loading more keeps the existing history and focuses the first additional entry");
+  tab.product.showRelationshipOverview();
+  await findButton(root, "单向关注（1）").click();
+  assert(root.querySelectorAll("article").length === 1 && root.querySelector("article").textContent.includes(OTHER) &&
+    root.querySelector("select").value === "ONE_WAY", "the active shortcut and narrow select agree");
+  tab.ownerUid = OTHER;
+  await findButton(root, "互相关注（1）").click();
+  assert(root.querySelector(".wfr-home") && !root.querySelector("article"), "a stale shortcut cannot display another owner's list");
+}
+
+async function reorderedDirectory() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const tab = openTab(browser, NAMES, { ownerUid: OWNER, context: { document, MutationObserver } });
+  const root = document.body;
+  const first = { id: "old", uid: LAN, displayName: "初见", observedAt: T, type: "VISIBLE_FOLLOWER_ADDED" };
+  const set = (events) => browser.storage.set(followerKey(OWNER), JSON.stringify({
+    schemaVersion: 1, ownerUid: OWNER, latestSnapshot: null, events,
+  }));
+  set([first]);
+  tab.product.showToolkitHome();
+  await root.querySelector(".wfr-find-people").click();
+  await findButton(root, "完整时间线").click();
+  const newer = Array.from({ length: 82 }, (_, i) => ({ ...first, id: "added" + i, uid: String(9000 + i),
+    displayName: "其他" + i, observedAt: "2026-10-02T08:30:00Z" }));
+  set([first, ...newer]);
+  await findButton(root, "← 返回").click();
+  const picks = () => root.querySelectorAll(".wfr-person-pick");
+  assert(picks().length === 20 && picks()[0].getAttribute("aria-pressed") === "true" &&
+    root.querySelector(".wfr-change-detail").textContent.includes("初见"),
+    "returning to a displaced account preserves the selection without rendering all preceding users");
+  for (const left of [63, 43, 23, 3]) await findButton(root, `加载更多（还有 ${left} 个账号）`).click();
+  assert(new Set(picks().map((button) => button.querySelector("strong").textContent)).size === 83 &&
+    picks().length === 83, "all accounts remain reachable exactly once after a large reorder");
+}
+
+async function historyDuringPanelVisit() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const root = document.body;
+  const events = Array.from({ length: 23 }, (_, i) => ({
+    id: String(i), uid: LAN, displayName: "记录" + i, type: "VISIBLE_FOLLOWER_ADDED",
+    observedAt: new Date(Date.parse(T) + i * 1000).toISOString(),
+  }));
+  const key = followerKey(OWNER);
+  const raw = JSON.stringify({ schemaVersion: 1, ownerUid: OWNER, latestSnapshot: null, events: events.reverse() });
+  browser.storage.set(key, raw);
+  let parses = 0;
+  const observedJSON = Object.create(JSON);
+  observedJSON.parse = (text) => {
+    if (text === raw) parses++;
+    return JSON.parse(text);
+  };
+  const tab = openTab(browser, NAMES, { ownerUid: OWNER,
+    context: { document, MutationObserver, JSON: observedJSON } });
+  const { product } = tab;
+  product.showToolkitHome();
+  await root.querySelector(".wfr-find-people").click();
+  const disclosure = root.querySelector(".wfr-alias-list");
+  assert(disclosure && !disclosure.querySelector("ul") && disclosure.textContent.includes("22 个"),
+    "a long alias history stays collapsed without rendering all its items");
+  disclosure.open = true;
+  await disclosure.dispatch("toggle");
+  const names = disclosure.querySelector("ul");
+  assert(names.children.length === 20 && names.children[0].textContent === "记录0",
+    "import order does not change chronological alias pages");
+  await findButton(disclosure, "下一页").click();
+  assert(names.children.length === 2 && names.children[1].textContent === "记录21",
+    "the last page replaces earlier aliases and excludes the current name");
+  tab.ownerUid = OTHER;
+  await findButton(disclosure, "上一页").click();
+  assert(!disclosure.querySelector("ul"), "an old alias list cannot reveal another page to a new owner");
+  tab.ownerUid = OWNER;
+  await findButton(root, "完整时间线").click();
+  assert(parses === 1 && root.querySelectorAll(".wfr-history-entry").length === 20,
+    "unchanged history is parsed once across Home, search and timeline");
+  browser.storage.set(key, raw.replace("记录22", "替换22"));
+  await findButton(root, "← 返回").click();
+  const detail = root.querySelector(".wfr-change-detail");
+  assert(findAll(detail, (node) => node.tagName === "H3")[0].textContent === "替换22" &&
+    !detail.textContent.includes("记录22"), "a same-size replacement invalidates the names and timeline together");
+  browser.failRead = (candidate) => candidate === key;
+  await findButton(root, "完整时间线").click();
+  assert(root.querySelector(".wfr-history-warning") && !root.querySelector(".wfr-history-entry"),
+    "a storage failure cannot fall back to a cached account");
+  browser.failRead = null;
+  browser.storage.set(key, raw);
+  product.showToolkitHome();
+  product.closePanel();
+  product.showToolkitHome();
+  assert(parses === 3 && !browser.writes.length && !browser.fetchCalls, "closing the last panel releases its validated states");
+  await root.querySelector(".wfr-find-people").click();
+  const previous = root.querySelector(".wfr-alias-list");
+  tab.ownerUid = OTHER;
+  previous.open = true;
+  await previous.dispatch("toggle");
+  assert(!previous.querySelector("ul") && !previous.open, "a delayed disclosure verifies its owner before rendering names");
+}
+
+async function peopleDirectory() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const tab = openTab(browser, NAMES, { ownerUid: OWNER, context: { document, MutationObserver } });
+  const root = document.body;
+  const noon = new Date(2024, 1, 29, 12).toISOString();
+  const base = { schemaVersion: 1, ownerUid: OWNER };
+  const friend = { ...base, latestSnapshot: {
+    capturedAt: T, reportedTotal: 1, visibleCount: 1, unresolvedRelationCount: 0,
+    records: [{ uid: LAN, screenName: "山风", following: true, followsMe: false, remark: "书展" }],
+  }, events: [{
+    id: "a", type: "SCREEN_NAME_CHANGED", subjectUid: LAN, displayName: "山风", detectedAt: noon,
+    previous: { screenName: "星河" }, current: { screenName: "山风" }, read: false,
+  }] };
+  const fans = { ...base, latestSnapshot: null, events: [
+    { id: "a", uid: LAN, displayName: "星河", observedAt: noon, type: "VISIBLE_FOLLOWER_ADDED" },
+    { id: "b", uid: LAN + "1", displayName: "山风", observedAt: new Date(2025, 0, 1, 12).toISOString(),
+      type: "VISIBLE_FOLLOWER_DISAPPEARED" },
+  ] };
+  browser.storage.set(radarKey(OWNER), JSON.stringify(friend));
+  browser.storage.set(followerKey(OWNER), JSON.stringify(fans));
+  browser.storage.set(notesKey(OWNER), JSON.stringify(notesState([[OTHER, HOSTILE, ["独立档案"]]])));
+  tab.product.showToolkitHome();
+  await root.querySelector(".wfr-find-people").click();
+  const picks = () => root.querySelectorAll(".wfr-person-pick");
+  const query = async (value) => {
+    const input = root.querySelector(".wfr-search");
+    input.value = value;
+    await input.dispatch("input");
+  };
+  assert(picks().length === 3 && picks()[0].textContent.includes(LAN + "1"), "all local sources share a UID directory");
+  await query("不存在的标签");
+  await findButton(root, "重置筛选").click();
+  assert(picks().length === 3 && document.activeElement === root.querySelector(".wfr-search"),
+    "a search without hits can return to the whole local directory in one action");
+  await query(LAN);
+  assert(picks().length === 2 && picks()[0].getAttribute("aria-pressed") === "true" &&
+    root.querySelector(".wfr-change-detail").querySelector(".wfr-uid").textContent === "UID " + LAN,
+    "exact UID takes precedence over the previously selected longer UID");
+  await query("书展");
+  assert(picks().length === 1 && picks()[0].textContent.includes("微博备注"), "search explains Weibo remark matches");
+  await query("独立档案");
+  assert(picks().length === 1 && root.textContent.includes(HOSTILE) && !root.querySelector("img"),
+    "a notes-only profile can be found by tag and is rendered as text");
+  const source = root.querySelector("select");
+  source.value = "fan";
+  await source.dispatch("change");
+  assert(!picks().length, "an archive without a current follower snapshot is not presented as a visible fan");
+  source.value = "all";
+  await source.dispatch("change");
+  await query("星河");
+  await findButton(root, "完整时间线").click();
+  assert(root.querySelectorAll(".wfr-history-entry").length === 2 && root.textContent.includes("记录昵称 · 星河"),
+    "same-ID events from both sources and historical name evidence remain visible");
+  await findButton(root, "← 返回").click();
+  assert(root.querySelector(".wfr-search").value === "星河" && document.activeElement === findButton(root, "完整时间线"),
+    "the global query and selected action survive a timeline round trip");
+  tab.ownerUid = OTHER;
+  await findButton(root, "完整时间线").click();
+  assert(root.querySelector(".wfr-home") && !root.textContent.includes("星河") &&
+    !browser.writes.length && !browser.fetchCalls, "a stale directory action is owner-scoped and read-only");
+}
+
+async function otherTabRefresh() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const timers = new Set();
+  const listeners = new Map();
+  const tab = openTab(browser, [...NAMES, "installRelationshipSync", "relationshipRestoreLockName"], { ownerUid: OWNER, context: {
+    document, MutationObserver, AbortController, window: { addEventListener() {}, removeEventListener() {} },
+    setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+    GM_addValueChangeListener(key, callback) { listeners.set(key, callback); return key; },
+    GM_removeValueChangeListener(key) { listeners.delete(key); },
+  } });
+  const root = document.body;
+  const flush = async () => {
+    for (const fn of [...timers]) { timers.delete(fn); await fn(); }
+  };
+  const remoteNote = (text, remote = true) => {
+    const key = notesKey(OWNER);
+    browser.storage.set(key, JSON.stringify(notesState([[LAN, text]])));
+    listeners.get(key)(key, null, "untrusted notification payload", remote);
+  };
+  tab.product.installToolkitLauncher();
+  tab.product.installRelationshipSync();
+  const openHome = async () => {
+    tab.product.showToolkitHome();
+    await new Promise(setImmediate);
+  };
+  await openHome();
+  const staleStart = findButton(root, "立即更新");
+  tab.ownerUid = OTHER;
+  await staleStart.click();
+  await new Promise(setImmediate);
+  tab.ownerUid = OWNER;
+  await openHome();
+  assert(!browser.fetchCalls && !browser.writes.length, "a stale Home button must not start a task for a new account");
+  const eventKey = radarKey(OWNER);
+  const event = { id: "detail", subjectUid: LAN, displayName: "原记录", type: "FOLLOW_ME_LOST",
+    detectedAt: T, read: false, previous: { followsMe: true }, current: { followsMe: false } };
+  const radar = { schemaVersion: 1, ownerUid: OWNER, latestSnapshot: null, events: [event] };
+  browser.storage.set(eventKey, JSON.stringify(radar));
+  tab.product.renderEvents(OWNER, radar, null, LAN);
+  const notifyEvents = (events) => {
+    browser.storage.set(eventKey, JSON.stringify({ ...radar, events }));
+    listeners.get(eventKey)(eventKey, null, null, true);
+  };
+  notifyEvents([]);
+  await findButton(root, "详情").click();
+  assert(root.textContent.includes("同步本地记录") && !root.textContent.includes("原记录"),
+    "opening an event during a pending restore waits before reading any detail");
+  notifyEvents([{ ...event, read: true }]);
+  await flush();
+  assert(root.textContent.includes("事件详情") && root.textContent.includes("已读") &&
+    !root.textContent.includes("标为已读"), "the detail uses the final read flag");
+  notifyEvents([{ ...event, displayName: "部分写入" }]);
+  await findButton(root, "← 返回").click();
+  assert(root.textContent.includes("同步本地记录") && !root.textContent.includes("部分写入"),
+    "returning to the list also waits for a pending restore");
+  notifyEvents([{ ...event, displayName: "最终版本" }]);
+  await flush();
+  assert(root.querySelector(".wfr-search").value === LAN && root.querySelector("article").textContent.includes("最终版本"),
+    "the restored list preserves the originating query");
+  notifyEvents([]);
+  await flush();
+  await findButton(root, "详情").click();
+  assert(root.textContent.includes("暂无事件") && !root.textContent.includes("最终版本"),
+    "a stale list cannot reopen a detail missing from the refreshed store");
+  browser.storage.set(eventKey, JSON.stringify({ ...radar, latestSnapshot: {
+    capturedAt: T, reportedTotal: 1, visibleCount: 1, unresolvedRelationCount: 0,
+    records: [{ uid: LAN, screenName: "原记录", following: true, followsMe: false, remark: null }],
+  } }));
+  tab.product.showRelationshipOverview();
+  await new Promise(setImmediate);
+  root.querySelector(".wfr-overview-history").open = true;
+  await findButton(root, "写档案").click();
+  await findButton(root, "← 返回").click();
+  assert(root.querySelector(".wfr-overview-history").open && document.activeElement === findButton(root, "写档案"),
+    "waiting for a consistent read preserves expanded history and focus in the overview");
+  browser.storage.delete(eventKey);
+  await openHome();
+  await root.querySelector(".wfr-find-people").click();
+  let release;
+  const restoring = browser.lockManager.request(tab.product.relationshipRestoreLockName(OWNER), { mode: "exclusive" },
+    () => new Promise((resolve) => { release = resolve; }));
+  await new Promise(setImmediate);
+  remoteNote("中间版本");
+  const notification = flush();
+  await new Promise(setImmediate);
+  assert(!root.querySelector(".wfr-sync-notice"), "an unfinished multi-domain restore must not publish a partial view");
+  remoteNote("第一份档案");
+  release();
+  await restoring;
+  await notification;
+  await flush();
+  await findButton(root, "刷新视图").click();
+  assert(root.querySelector(".wfr-person-pick") && root.querySelector(".wfr-change-detail").textContent.includes("第一份档案"),
+    "an empty directory loads the first matching person on refresh");
+  browser.storage.delete(notesKey(OWNER));
+  await openHome();
+  remoteNote("本页", false);
+  assert(timers.size === 0, "local writes do not trigger a remote refresh");
+  document.visibilityState = "hidden";
+  remoteNote("他页");
+  await flush();
+  assert(root.textContent.includes("0 份档案"), "a hidden tab defers rebuilding its views");
+  document.visibilityState = "visible";
+  await document.dispatch("visibilitychange");
+  await flush();
+  assert(root.textContent.includes("1 份档案"), "resuming re-reads validated storage");
+  await root.querySelector(".wfr-find-people").click();
+  const search = root.querySelector(".wfr-search");
+  search.value = LAN;
+  await search.dispatch("input");
+  remoteNote("另一页");
+  remoteNote("最新原文");
+  assert(timers.size === 1, "remote changes are coalesced");
+  await flush();
+  assert(root.contains(search) && root.textContent.includes("他页"), "notification does not replace a search in progress");
+  await findButton(root, "刷新视图").click();
+  assert(root.textContent.includes("最新原文") && root.querySelector(".wfr-search").value === LAN, "explicit refresh preserves the filter");
+  await findButton(root, "友人档案").click();
+  await findButton(root, "编辑").click();
+  const draft = textarea(root);
+  draft.value = "本地草稿";
+  await draft.dispatch("input");
+  remoteNote("远端新文");
+  await flush();
+  assert(textarea(root) === draft && draft.value === "本地草稿" && root.textContent.includes("检查冲突"),
+    "a remote note update keeps the editor and its original conflict token");
+  await findButton(root, "刷新视图").click();
+  assert(textarea(root) === draft && root.contains(findButton(root, "刷新视图")), "refresh defers without replacing the editor");
+  await findButton(root, "保存").click();
+  assert(textarea(root) === draft && root.textContent.includes("远端新文") && !browser.writes.length,
+    "the stale edit still encounters a write conflict");
+  await findButton(root, "取消").click();
+  await findButton(root, "刷新视图").click();
+  assert(!root.querySelector(".wfr-sync-notice") && root.textContent.includes("远端新文"), "the refresh stays available after cancel");
+  await findButton(root, "编辑").click();
+  const privateDraft = textarea(root);
+  privateDraft.value = "保留待续";
+  await privateDraft.dispatch("input");
+  remoteNote("延迟到达");
+  tab.ownerUid = OTHER;
+  await flush();
+  assert(!listeners.has(notesKey(OWNER)) && listeners.has(notesKey(OTHER)) && !root.textContent.includes("延迟到达") &&
+    !root.contains(privateDraft) && tab.product.shouldProtectPageUnload() &&
+    !browser.fetchCalls && !browser.writes.length, "switching owners detaches old listeners and drops pending private updates");
+  tab.ownerUid = OWNER;
+  await document.dispatch("visibilitychange");
+  await new Promise(setImmediate);
+  assert(textarea(root) === privateDraft && privateDraft.value === "保留待续", "returning to the original owner resumes the private draft");
+  await findButton(root, "保存").click();
+  assert(root.textContent.includes("延迟到达") && !browser.writes.length, "a suspended editor keeps its original conflict token");
+  remoteNote("冲突出现后的新版本");
+  await flush();
+  assert(root.querySelector(".wfr-note-conflict").textContent.includes("冲突出现后的新版本") &&
+    findButton(root, "用我的内容覆盖").disabled && textarea(root) === privateDraft && !browser.writes.length,
+    "a newer conflict updates the comparison and expires the old overwrite choice without touching the draft");
+  await findButton(root, "保存").click();
+  assert(!findButton(root, "用我的内容覆盖").disabled && textarea(root) === privateDraft && !browser.writes.length,
+    "a new review can offer an explicit overwrite without changing the original save token");
+  browser.failRead = (key) => key === notesKey(OWNER);
+  await findButton(root, "放弃我的修改，使用已保存的版本").click();
+  assert(textarea(root) === privateDraft && tab.product.shouldProtectPageUnload() && !browser.writes.length,
+    "using a saved version that cannot be read must not discard the draft");
+  browser.failRead = null;
+  await findButton(root, "放弃我的修改，使用已保存的版本").click();
+  assert(!textarea(root) && root.querySelector(".wfr-note-text").textContent === "冲突出现后的新版本" && !browser.writes.length,
+    "discarding a conflicted draft displays the latest saved version even after another remote write");
+  await findButton(root, "编辑").click();
+  textarea(root).value = "本页保存";
+  // Another tab writes after the lock is released but before our editor has
+  // received the result of the first write.
+  const request = browser.lockManager.request;
+  browser.lockManager.request = async (...args) => {
+    const result = await request(...args);
+    browser.lockManager.request = request;
+    remoteNote("再次更新");
+    await flush();
+    return result;
+  };
+  await findButton(root, "保存").click();
+  await new Promise(setImmediate);
+  await flush();
+  assert(root.querySelector(".wfr-note-text").textContent === "再次更新" && browser.writes.length === 1,
+    "a notification arriving before the save callback settles cannot leave an outdated note on screen");
+
+  tab.product.closePanel();
+  tab.product.setPagePreferences({ showProfileFriendNotes: true });
+  tab.location.pathname = "/u/" + LAN;
+  const { main } = mountProfileSkeleton(document);
+  assert(tab.product.ensureProfileFriendNotes() && root.querySelector(".wfr-note-text").textContent === "再次更新",
+    "the profile starts with the latest note");
+  root.removeChild(main);
+  assert(!tab.product.ensureProfileFriendNotes(), "the profile host is temporarily unavailable");
+  remoteNote("主页重绘期间的新备注");
+  await flush();
+  mountProfileSkeleton(document);
+  assert(tab.product.ensureProfileFriendNotes() && root.querySelector(".wfr-note-text").textContent === "主页重绘期间的新备注",
+    "a remote change while the profile host is detached reaches its reused editor");
 }
 
 async function homeAndPanelFocus() {
@@ -516,7 +975,88 @@ async function observedFactsAreNotDuplicated() {
     !withExtras.panel().textContent.includes("海边的岚"),
     "with Profile Extras on, the same history is not rendered a second time"
   );
+  browser.storage.set(followerKey(OWNER), "{damaged");
+  for (const tab of [alone, withExtras]) {
+    tab.product.rebuildProfileFriendNotes();
+    assert(tab.panel().querySelectorAll(".wfr-history-warning").length === 1 &&
+      findButton(tab.panel(), "关系时间线（1 条事件）"), "an incomplete profile history labels the surviving source");
+  }
+  // The route changes before the scheduled replacement of the profile panel.
+  alone.location.pathname = `/u/${OTHER}`;
+  await findButton(alone.panel(), "关系时间线（1 条事件）").click();
+  await findButton(alone.panel(), "添加备注与标签").click();
+  assert(!alone.document.querySelector(".wfr-overlay") && !textarea(alone.panel()),
+    "stale profile controls cannot open the previous user's history or editor");
+  alone.location.pathname = `/u/${LAN}`;
+  await findButton(alone.panel(), "添加备注与标签").click();
+  const draft = textarea(alone.panel());
+  draft.value = "保留草稿";
+  browser.storage.set(radarKey(OWNER), null);
+  browser.storage.set(followerKey(OWNER), null);
+  alone.product.refreshActiveProfile(OWNER);
+  assert(textarea(alone.panel()) === draft && draft.value === "保留草稿" &&
+    !alone.panel().querySelector(".wfr-history-warning") && !alone.panel().textContent.includes("关系时间线") &&
+    !alone.panel().textContent.includes("海边的岚"), "replacing history removes stale observations and preserves the editor");
   assert(browser.writes.length === 0, "rendering observed facts writes nothing");
+}
+
+async function noteOwnerIsolation() {
+  const browser = createSharedBrowser();
+  const tab = openProfileTab(browser);
+  const root = tab.document.body;
+  const click = (label) => findButton(root, label).click();
+  const replaceNote = (note) => browser.storage.set(notesKey(OWNER), JSON.stringify(notesState([[LAN, note]])));
+  replaceNote("旧备注");
+  tab.product.showFriendNoteDetail(OWNER, LAN);
+  replaceNote("其他标签页的新内容");
+  tab.ownerUid = OTHER;
+  await click("编辑");
+  assert(!textarea(root) && statusText(root).includes("登录账号"), "a stale editor cannot read the previous owner's updated note");
+  tab.ownerUid = OWNER;
+  await click("编辑");
+  const draft = textarea(root);
+  draft.value = "我的草稿";
+  replaceNote("后来保存的备注");
+  tab.ownerUid = null;
+  await click("取消");
+  assert(textarea(root) === draft && draft.value === "我的草稿" && !root.textContent.includes("后来保存的备注"),
+    "cancel cannot discard a draft or reload private text without a reliable owner");
+  tab.ownerUid = OWNER;
+  await click("保存");
+  tab.ownerUid = OTHER;
+  await click("放弃我的修改，使用已保存的版本");
+  await click("用我的内容覆盖");
+  assert(textarea(root) === draft && root.querySelector(".wfr-note-conflict") && !browser.writes.length,
+    "a stale conflict choice cannot discard the draft or silently change its base version");
+  tab.ownerUid = OWNER;
+  await click("取消");
+  assert(!textarea(root) && root.textContent.includes("后来保存的备注"), "the original owner can still cancel and reload");
+
+  tab.product.showFriendNotesManager({ query: "后来保存" });
+  for (const label of ["查看与编辑", "删除档案", "确认删除", "← 返回", "打开浏览体验设置"]) await click(label);
+  tab.ownerUid = OTHER;
+  await click("← 返回");
+  assert(root.querySelector(".wfr-home"), "returning from settings cannot replay another owner's last search");
+
+  tab.ownerUid = OWNER;
+  tab.visit(`/u/${LAN}`);
+  tab.product.showFriendNoteDetail(OWNER, LAN);
+  const dialog = root.querySelector(".wfr-overlay");
+  await findButton(dialog, "添加备注与标签").click();
+  textarea(dialog).value = "回调前切号";
+  const request = browser.lockManager.request;
+  browser.lockManager.request = async (...args) => {
+    const result = await request(...args);
+    tab.ownerUid = OTHER;
+    return result;
+  };
+  await findButton(dialog, "保存").click();
+  assert(JSON.parse(browser.storage.get(notesKey(OWNER))).notes[LAN].note === "回调前切号" &&
+    !textarea(dialog) && !root.textContent.includes("回调前切号") && !tab.product.shouldProtectPageUnload(),
+    "a committed save cannot copy private text into the next owner's dialog or profile");
+  tab.ownerUid = OWNER;
+  await findButton(dialog, "切回原账号后查看").click();
+  assert(dialog.textContent.includes("回调前切号"), "the original owner can reopen the committed note");
 }
 
 async function sidebarPreferencesSurviveConcurrentEdits() {
@@ -676,6 +1216,10 @@ async function manager() {
   await findAll(dom.document.body, (node) => node.tagName === "BUTTON" && node.textContent.startsWith("加载更多"))[0].click();
   assert(cards().length === 45, "the last page completes the list");
   assert(cards()[40].contains(dom.document.activeElement), "loading the last page focuses the first newly shown profile");
+  await findButton(cards()[41], "查看与编辑").click();
+  await findButton(dom.document.body, "← 返回").click();
+  assert(cards().length === 45 && dom.document.activeElement === findButton(cards()[41], "查看与编辑"),
+    "returning from a note restores its original action on the expanded page");
 
   const search = findAll(dom.document.body, (node) => node.tagName === "INPUT")[0];
   search.value = "第 7 位";
@@ -699,6 +1243,45 @@ async function manager() {
     browser.writes.length === 0 && browser.fetchCalls === 0,
     "browsing and searching the manager neither writes nor sends requests"
   );
+}
+
+async function missingNoteTag() {
+  for (const viaDetail of [false, true]) {
+    const browser = createSharedBrowser();
+    const dom = createFakeDocument();
+    const root = dom.document.body;
+    const { product } = openTab(browser, ["showFriendNotesManager", "announceRelationshipChange"],
+      { ownerUid: OWNER, context: dom });
+    const others = Array.from({ length: viaDetail ? 101 : 1 }, (_, i) =>
+      [String(5000 + i), "私人备注", [`分组${i}`]]);
+    const store = (tags) => browser.storage.set(notesKey(OWNER),
+      JSON.stringify(notesState([[LAN, "公开备注", tags], ...others])));
+    store(["可分享"]);
+    product.showFriendNotesManager();
+    if (viaDetail) {
+      const finder = root.querySelector(".wfr-tag-finder").querySelector("input");
+      finder.value = "可分享";
+      await finder.dispatch("input");
+    }
+    const select = root.querySelector("select");
+    select.value = "可分享";
+    await select.dispatch("change");
+    assert(root.textContent.includes("匹配 1 条"), "the selected tag initially matches one note");
+    if (viaDetail) await findButton(root, "查看与编辑").click();
+    store([]);
+    if (!viaDetail) product.announceRelationshipChange(OWNER, true);
+    await findButton(root, viaDetail ? "← 返回" : "刷新视图").click();
+    const restored = root.querySelector("select");
+    const csv = findButton(root, "导出当前档案 CSV");
+    const markdown = findButton(root, "导出当前档案 Markdown");
+    assert(restored.value === "可分享" && restored.textContent.includes("当前无记录") &&
+      !root.querySelector("article") && csv.disabled && markdown.disabled,
+      "losing the last use of a tag must not expand the list or enable exporting unrelated notes");
+    restored.value = "";
+    await restored.dispatch("change");
+    assert(root.textContent.includes("私人备注") && !csv.disabled && !markdown.disabled,
+      "explicitly clearing the tag enables all notes again");
+  }
 }
 
 // Keys pressed while an input method is composing belong to the IME.
@@ -1027,7 +1610,7 @@ async function listsRestorePositionAfterChildViews() {
   browser.storage.set(radarKey(OWNER), JSON.stringify(state));
   const tab = openTab(browser, [
     ...NAMES,
-    "observeFollowerEventComparisons: (observe) => { const compare = compareFollowerEventsNewestFirst; compareFollowerEventsNewestFirst = (left, right) => { observe(); return compare(left, right); }; }",
+    "observeFollowerEventComparisons: (observe) => { const compare = compareEventTimes; compareEventTimes = (left, right) => { observe(); return compare(left, right); }; }",
     "observeFollowerFilters: (observe) => { const match = matchesFollowerEventQuery; matchesFollowerEventQuery = (...args) => { observe(); return match(...args); }; }",
   ], {
     ownerUid: OWNER,
@@ -1546,6 +2129,7 @@ async function listViewsShowNotesFilterReadAndExport() {
     JSON.parse(browser.storage.get(radarKey(OWNER))).events.every((event) => event.read),
     "completion after closing the detail saves read state without reopening the panel");
 
+  browser.storage.set(radarKey(OWNER), JSON.stringify(radarState));
   tab.product.renderEvents(OWNER, radarState, null, { unreadOnly: true });
   await findButton(dom.document.body.querySelector("article"), "详情").click();
   const replacement = JSON.stringify({ ...radarState, events: [] });
@@ -1610,6 +2194,11 @@ async function listViewsShowNotesFilterReadAndExport() {
 
 (async () => {
   await independentAutoSettings();
+  await personHistoryAndSearch();
+  await reorderedDirectory();
+  await historyDuringPanelVisit();
+  await peopleDirectory();
+  await otherTabRefresh();
   await homeAndPanelFocus();
   await sidebarPreferencesSurviveConcurrentEdits();
   await lockedPanelIsNotReplaced();
@@ -1621,7 +2210,9 @@ async function listViewsShowNotesFilterReadAndExport() {
   await replacedCustomProfile();
   await profilePanel();
   await observedFactsAreNotDuplicated();
+  await noteOwnerIsolation();
   await manager();
+  await missingNoteTag();
   await imeComposition();
   await sameTabSync();
   console.log("friend notes profile and manager invariants passed");

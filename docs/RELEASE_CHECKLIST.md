@@ -8,6 +8,8 @@ Before publishing, sign in to [Weibo](https://weibo.com/) on desktop. Use test d
 
 - [ ] Open **Weibo Toolkit** at the bottom right. At full and half width, check that **一键全部更新**, four tool cards, and **备份与设置** fit without clipping or horizontal scrolling.
 - [ ] Press `Escape`. Focus returns to the launcher.
+- [ ] Open **全局搜索**. Search by nickname, UID, note, and tag. Open a timeline and return. The query and selection remain.
+- [ ] Open the toolkit in two tabs and save a note in one. Home in the other tab refreshes, and an open list offers **刷新视图**.
 - [ ] Start **一键全部更新**. The toolkit scans the following list first, then followers. Individual update buttons stay disabled.
 - [ ] Cancel each step on separate runs. Cancelling step one preserves both snapshots. Cancelling step two keeps the new following list and previous follower list.
 - [ ] Close the panel mid-scan. Home offers **查看进度** during the scan and **查看结果** after background completion.
@@ -39,7 +41,7 @@ Before publishing, sign in to [Weibo](https://weibo.com/) on desktop. Use test d
 - [ ] Save a preset, reset filters, then reapply it.
 - [ ] Try **选择当前页** and **按顺序选满** across pages. Verify skip notices and exclusions for mutual follows and accounts with readable notes.
 - [ ] In **移除记录**, search by UID or nickname. If records exist, compare the CSV count and contents with the matches. Check filters, page, and scroll position on return.
-- [ ] Preview **移除粉丝** and **移除所选粉丝**. Check names, batch count, and warnings. Focus starts on **取消**. **Cancel both previews.**
+- [ ] Preview **移除粉丝** on a card and **预览移除** for a selection. Check names, batch count, and warnings. Focus starts on **取消**. **Cancel both previews.**
 
 ## Private messages
 

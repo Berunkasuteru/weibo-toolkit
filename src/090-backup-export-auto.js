@@ -197,14 +197,9 @@
       lines.push("暂无已存事件。", "");
       return lines.join("\n");
     }
-    lines.push(
-      ...buildExportMarkdownTable(
-        EVENT_EXPORT_COLUMNS,
-        ordered.map(eventExportRow)
-      ),
-      ""
-    );
-    return lines.join("\n");
+    return lines.concat(buildExportMarkdownTable(
+      EVENT_EXPORT_COLUMNS, ordered.map(eventExportRow)
+    ), "").join("\n");
   }
 
   const EVENT_EXPORT_FORMATS = Object.freeze({

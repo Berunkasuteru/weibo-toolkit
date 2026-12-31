@@ -17,7 +17,8 @@
   }
 
   function normalizeHygieneDate(value) {
-    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    // Date.parse accepts year zero, but a native date input would clear it.
+    if (typeof value !== "string" || !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value)) {
       return null;
     }
     const timestamp = Date.parse(value + "T00:00:00.000Z");
@@ -804,6 +805,7 @@
       return;
     }
     if (isPlainObject(viewState) && viewState.ownerUid !== owner.uid) return showToolkitHome();
+    if (deferRelationshipView(owner.uid, () => showFollowerRemovalLog(viewState))) return;
     const view = isPlainObject(viewState)
       ? {
           query: typeof viewState.query === "string" ? viewState.query : "",
@@ -830,6 +832,7 @@
           onBack: showFollowerHygiene,
         };
     const body = showPanel("移除记录", ownerBackAction(owner.uid, view.onBack));
+    watchRelationshipPanel(body, owner.uid, () => showFollowerRemovalLog({ ...view, ownerUid: owner.uid }), true);
     body.append(
       createElement(
         "p",
@@ -890,7 +893,11 @@
     const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
     let matching = newestFirst;
     let shown = 0;
+    watchRelationshipPanel(body, owner.uid, () => showFollowerRemovalLog({
+      ...view, ownerUid: owner.uid, query: search.value, shown, scrollTop: body.scrollTop,
+    }), true);
     function renderMore(batchSize = FOLLOWER_REMOVAL_LOG_PAGE_SIZE) {
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
       const next = matching.slice(shown, shown + batchSize);
       for (const entry of next) {
         const item = createElement("article", null, "wfr-event");
@@ -929,6 +936,7 @@
       moreButton.textContent = "加载更多（还有 " + String(remaining) + " 条）";
     }
     function renderList(initialLimit = FOLLOWER_REMOVAL_LOG_PAGE_SIZE) {
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
       clearNode(list);
       const needle = String(search.value || "").trim().toLowerCase();
       matching =
@@ -979,11 +987,15 @@
     return filters;
   }
 
-  function validPresetThresholds(filters) {
+  function validPresetBounds(filters) {
     return isPlainObject(filters) &&
       ["statusesMax", "statusesMin", "followersMax", "followersMin", "friendsMax"].every((key) => {
         const value = filters[key];
         return value == null || value === "" || normalizeHygieneThreshold(value) !== null;
+      }) &&
+      ["createdAfter", "createdBefore"].every((key) => {
+        const value = filters[key];
+        return value == null || value === "" || normalizeHygieneDate(value) !== null;
       });
   }
 
@@ -1007,7 +1019,7 @@
         presets.push({
           name: entry.name,
           filters: hygienePresetFilters(entry.filters),
-          invalidThreshold: !validPresetThresholds(entry.filters),
+          invalidBounds: !validPresetBounds(entry.filters),
         });
         if (presets.length >= FOLLOWER_HYGIENE_PRESET_LIMIT) break;
       }
@@ -1067,7 +1079,7 @@
         entry.name.trim() === "" ||
         entry.name.length > FOLLOWER_HYGIENE_PRESET_NAME_MAX ||
         seenNames.has(entry.name) ||
-        !validPresetThresholds(entry.filters)
+        !validPresetBounds(entry.filters)
       ) {
         return false;
       }
@@ -1308,8 +1320,7 @@
       !uncertain &&
       !batchActive &&
       !followerRemovalInFlight &&
-      !followerUpdateRunning &&
-      !updateRunning;
+      !removalState.scanBlocked();
     let selectionInput = null;
     let selectionLabel = null;
     if (selectionEligible) {
@@ -1409,8 +1420,8 @@
       removedButton.type = "button";
       removedButton.disabled = true;
       refreshButton.type = "button";
-      refreshButton.disabled = batchActive || followerRemovalInFlight;
-      refreshButton.addEventListener("click", () => void updateFollowersNow());
+      refreshButton.disabled = batchActive || followerRemovalInFlight || removalState.scanBlocked();
+      refreshButton.addEventListener("click", removalState.updateSnapshot);
       actions.append(removedButton, refreshButton);
     } else if (uncertain) {
       item.append(
@@ -1436,8 +1447,7 @@
         "wfr-button wfr-danger"
       );
       removeButton.type = "button";
-      removeButton.disabled =
-        batchActive || followerRemovalInFlight || followerUpdateRunning || updateRunning;
+      removeButton.disabled = batchActive || followerRemovalInFlight || removalState.scanBlocked();
       const status = createElement(
         "p",
         removalState.messages.get(record.uid) || "",
@@ -1572,6 +1582,12 @@
     return item;
   }
 
+  function refreshOpenFollowerHygiene() {
+    const view = relationshipPanel;
+    if (view?.onScanChange && !panelExitLocked && !followerRemovalInFlight &&
+        panelRoot?.contains(view.body) && isCurrentOwner(view.ownerUid)) view.onScanChange();
+  }
+
   function showFollowerHygiene(initialViewState) {
     const restoredView = isPlainObject(initialViewState)
       ? initialViewState
@@ -1582,14 +1598,26 @@
       return;
     }
     if (restoredView && restoredView.ownerUid !== owner.uid) return showToolkitHome();
+    if (deferRelationshipView(owner.uid, () => showFollowerHygiene(initialViewState))) return;
     const loaded = loadFollowerState(owner.uid);
     if (!loaded.ok) {
       showFollowerFailure(loaded);
       return;
     }
     const body = showPanel("粉丝体检", true);
+    if (!panelRoot?.contains(body)) return;
+    const updateSnapshot = ownerBackAction(owner.uid, () => void updateFollowersNow());
+    const scanning = () => followerUpdateRunning || updateRunning;
+    let wasScanning = scanning();
+    let staleSnapshot = false;
     const snapshot = loaded.state.latestSnapshot;
+    const scanBlocked = () => scanning() || staleSnapshot || Boolean(snapshot?.requiresRemovalRefresh);
+    const scanHint = () => staleSnapshot
+      ? "粉丝快照已变更或无法读取，请重新读取后核对名单。"
+      : scanning() ? "关系扫描进行中，暂时无法选择或移除。"
+      : "当前名单来自备份。移除粉丝前，请先更新粉丝快照。";
     if (snapshot === null) {
+      watchRelationshipPanel(body, owner.uid, () => showFollowerHygiene(), true);
       body.append(
         createElement("p", "还没有可用的粉丝快照。", "wfr-muted"),
         createElement(
@@ -1604,7 +1632,13 @@
         "wfr-button wfr-primary"
       );
       updateButton.type = "button";
-      updateButton.addEventListener("click", () => void updateFollowersNow());
+      updateButton.disabled = wasScanning;
+      relationshipPanel.onScanChange = () => {
+        if (updateButton.disabled === scanning()) return;
+        if (scanning()) updateButton.disabled = true;
+        else showFollowerHygiene();
+      };
+      updateButton.addEventListener("click", updateSnapshot);
       body.append(updateButton);
       return;
     }
@@ -1648,19 +1682,21 @@
     let notesRaw;
     let protectionNotice = "";
 
-    let syncNoteTagOptions = () => {};
-
     // Recomputed whenever it is about to be relied on, because notes can be
     // added, removed or become unreadable in another tab while this panel is
     // open. What the page says is brought in line every time: the warning
     // below the summary and the note on each visible card. A protection that
     // has silently weakened would be worse than none.
     function refreshProtection(notes) {
+      // A stable, freshly validated store keeps the same protection and tag
+      // options across pages and edits to the removal preview.
+      if (notes.ok && notes.raw === notesRaw && notedUidsSnapshot !== null) return;
       const visibleBefore = visibleProtectionSignature();
       const noted = notes.ok ? notes.state.notes : null;
       notesRaw = notes.raw;
       notedUidsSnapshot = noted;
-      syncNoteTagOptions();
+      tagOptionsDirty = true;
+      renderNoteTagOptions(noteTag.value);
       protectionNotice = notes.ok
         ? ""
         : "友人档案现在无法读取，批量选择无法跳过有档案的账号。请逐个核对名单。";
@@ -1717,8 +1753,12 @@
     let batchConfirmation = null;
     let filterInputs = [];
     let filterInputTimer = null;
+    const textFilters = [];
     let currentPagination = null;
     let activeSingleConfirmationDismiss = null;
+    function isFilterComposing() {
+      return textFilters.some((field) => field.composing());
+    }
     function clearPendingFilterInput() {
       if (filterInputTimer === null) return false;
       clearTimeout(filterInputTimer);
@@ -1726,7 +1766,7 @@
       return true;
     }
     function flushPendingFilterInput() {
-      if (filterInputTimer !== null) {
+      if (filterInputTimer !== null || filterError()) {
         clearPendingFilterInput();
         renderResults(true);
       }
@@ -1738,6 +1778,10 @@
       dismiss();
     }
     function trackSingleConfirmation(dismiss) {
+      if (batchConfirmation !== null) {
+        invalidateBatchConfirmation();
+        renderSelectionToolbar();
+      }
       activeSingleConfirmationDismiss = dismiss;
     }
     function clearSingleConfirmation(dismiss) {
@@ -1756,6 +1800,8 @@
     const removalState = {
       successfullyRemovedUids,
       uncertainRemovalUids,
+      scanBlocked,
+      updateSnapshot,
       messages: removalMessages,
       confirmRemoval,
       selectedUids,
@@ -1830,7 +1876,7 @@
       if (
         cardSelectionInputs.get(record.uid) !== input ||
         (batchStatus && batchStatus.active) ||
-        followerRemovalInFlight || followerUpdateRunning || updateRunning
+        followerRemovalInFlight || scanBlocked()
       ) {
         input.checked = selectedUids.has(record.uid);
         return;
@@ -1841,9 +1887,7 @@
         canonicalUid === record.uid &&
         !successfullyRemovedUids.has(record.uid) &&
         !uncertainRemovalUids.has(record.uid) &&
-        !followerRemovalInFlight &&
-        !followerUpdateRunning &&
-        !updateRunning;
+        !followerRemovalInFlight && !scanBlocked();
       if (!checked) {
         selectedUids.delete(record.uid);
         selectionMessage = "";
@@ -1886,8 +1930,8 @@
 
     async function confirmRemoval(record, status) {
       if (!isCurrentOwner(owner.uid)) return showToolkitHome();
-      if (filterInputTimer !== null) {
-        flushPendingFilterInput();
+      if (filterInputTimer !== null || filterError()) {
+        renderResults(true);
         return;
       }
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) {
@@ -1895,8 +1939,8 @@
         refreshCard(record.uid);
         return;
       }
-      if (followerUpdateRunning || updateRunning) {
-        removalMessages.set(record.uid, "关系扫描进行中，暂时无法移除。");
+      if (scanBlocked()) {
+        removalMessages.set(record.uid, scanHint());
         refreshCard(record.uid);
         return;
       }
@@ -1927,7 +1971,7 @@
         for (const control of enabled) control.disabled = false;
         syncPresetButtons();
       }
-      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+      if (!panelRoot?.contains(body) || !isCurrentOwner(owner.uid)) return showToolkitHome();
       if (result.failureKind === "REMOVAL_NOTE_CHANGED") {
         removalMessages.set(record.uid, followerRemovalResultMessage(result));
         renderResults(false);
@@ -1948,9 +1992,20 @@
     // One compact factual line instead of four stacked rows. The filtering
     // caveat keeps its own muted line: the API result is never claimed complete.
     const summaryLine = createElement("p", "", "wfr-row wfr-hygiene-summary");
+    summaryLine.setAttribute("role", "status");
     const protectionLine = createElement("p", "", "wfr-muted wfr-hygiene-preset-status");
     protectionLine.setAttribute("role", "status");
-    body.append(summaryLine, protectionLine);
+    const scanNotice = createElement("div", null, "wfr-muted wfr-hygiene-preset-status");
+    scanNotice.setAttribute("role", "status");
+    function renderScanNotice() {
+      scanNotice.textContent = scanBlocked() ? scanHint() : "";
+      if (wasScanning || !scanBlocked()) return;
+      const action = createFriendNoteButton(staleSnapshot ? "重新读取快照" : "更新粉丝快照");
+      action.addEventListener("click", staleSnapshot ? reloadHygiene : updateSnapshot);
+      scanNotice.append(action);
+    }
+    renderScanNotice();
+    body.append(summaryLine, protectionLine, scanNotice);
     appendFollowerVisibilityNote(body, snapshot);
 
     // Writes a stored filter set back into the controls. The values pass
@@ -1959,7 +2014,7 @@
       mode.value = filters.mode;
       queryInput.input.value = filters.query;
       noteMode.value = filters.noteMode;
-      renderNoteTagOptions(filters.noteTag);
+      renderNoteTagOptions(filters.noteTag, true);
       ownerNotFollowing.input.checked = filters.ownerNotFollowing;
       unverified.input.checked = filters.unverified;
       for (const [field, value] of [
@@ -1981,10 +2036,13 @@
     // Collapsed by default, so the first cards start near the top. This is view
     // state only and is never persisted.
     let filtersExpanded = false;
+    const quickBar = createElement("div", null, "wfr-hygiene-quick");
+    quickBar.setAttribute("role", "group");
+    quickBar.setAttribute("aria-label", "快捷筛选");
     const filterBar = createElement("div", null, "wfr-hygiene-bar");
-    const filterSummary = createElement("span", "", "wfr-hygiene-filter-summary");
-    const filterToggle = createElement("button", "设置筛选", "wfr-button");
-    filterToggle.type = "button";
+    const filterSummary = createElement("div", null, "wfr-hygiene-filter-summary");
+    const filterToggle = createFriendNoteButton("高级筛选");
+    const resetFiltersButton = createFriendNoteButton("重置筛选");
     const removalLogButton = createElement("button", "移除记录", "wfr-button");
     removalLogButton.type = "button";
     removalLogButton.addEventListener("click", () => {
@@ -1995,8 +2053,8 @@
         onBack: () => showFollowerHygiene(saved),
       });
     });
-    filterBar.append(filterSummary, removalLogButton, filterToggle);
-    body.append(filterBar);
+    filterBar.append(filterSummary, resetFiltersButton, removalLogButton, filterToggle);
+    body.append(quickBar, filterBar);
 
     const controls = createElement("div", null, "wfr-hygiene-controls");
     controls.id = "wfr-hygiene-filters";
@@ -2043,6 +2101,20 @@
         presetSelect.append(option);
       }
       presetSelect.value = selectedName || "";
+      syncCurrentPreset();
+    }
+
+    // A changed filter or a preset edited in another tab is no longer the
+    // selected saved plan. Keep the editable name available for an explicit save.
+    function syncCurrentPreset() {
+      if (presetSelect.value) {
+        const chosen = presets.find((preset) => preset.name === presetSelect.value);
+        if (!chosen || filterError() ||
+            JSON.stringify(chosen.filters) !== JSON.stringify(hygienePresetFilters(readFilters()))) {
+          presetSelect.value = "";
+          presetStatus.textContent = "";
+        }
+      }
       syncPresetButtons();
     }
 
@@ -2091,31 +2163,22 @@
     const noteTagControl = buildHygieneSelect("友人标签", [["", "全部标签"]]);
     const noteTag = noteTagControl.select;
     noteTag.value = "";
-    function renderNoteTagOptions(selectedTag) {
+    let tagOptionsDirty = true;
+    let listedTags = [];
+    const tagPicker = createTagPicker(owner.uid, noteTag, noteTagControl.label, (tag) => "#" + tag);
+    function renderNoteTagOptions(selectedTag, reset = false) {
       const current = typeof selectedTag === "string" ? selectedTag.trim() : "";
-      clearNode(noteTag);
-      const allOption = createElement("option", "全部标签");
-      allOption.value = "";
-      noteTag.append(allOption);
-      const tags = listFriendNoteTagsSorted(notedUidsSnapshot);
-      for (const tag of tags) {
-        const option = createElement("option", "#" + tag);
-        option.value = tag;
-        noteTag.append(option);
+      // Most visits use only the quick filters. Build the potentially large
+      // option list only when visible, and keep it on text-only note changes.
+      if (filtersExpanded && tagOptionsDirty) {
+        const tags = listFriendNoteTagsSorted(notedUidsSnapshot);
+        if (listedTags.length !== tags.length || tags.some((tag, index) => tag !== listedTags[index])) {
+          listedTags = tags;
+        }
+        tagOptionsDirty = false;
       }
-      if (current !== "" && !tags.includes(current)) {
-        const missingOption = createElement(
-          "option",
-          "#" + current + "（当前无记录）"
-        );
-        missingOption.value = current;
-        noteTag.append(missingOption);
-      }
-      noteTag.value = current;
+      tagPicker.set(listedTags, current, reset);
     }
-    syncNoteTagOptions = () => {
-      renderNoteTagOptions(noteTag.value);
-    };
     controls.append(
       modeControl.label,
       sortControl.label,
@@ -2187,21 +2250,36 @@
     sourceGroup.append(sourceOptions);
     controls.append(sourceGroup);
     controls.hidden = true;
+    // Shortcuts edit the actual criteria so presets, manual fields and the
+    // selection review all use one filter. The source group remains an OR.
+    const recommendation = sourceInputs.find((entry) => entry.key === "RECOMMENDATION").input;
+    const quickFilters = [
+      ["未关注 TA", ownerNotFollowing.input],
+      ["未认证", unverified.input],
+      ["无友人档案", noteMode, "WITHOUT_NOTE", "ALL"],
+      ["公开微博 0 条", statusesMax.input, "0"],
+      ["推荐来源", recommendation],
+    ].map(([text, input, value, empty]) => {
+      const button = createFriendNoteButton(text, "wfr-button wfr-relation-filter");
+      const active = () => input.type === "checkbox" ? input.checked === true
+        : input.type === "number" ? normalizeHygieneThreshold(input.value) === 0
+          : input.value === value;
+      button.addEventListener("click", () => {
+        if (!canEditFilters(button)) return;
+        setCriterion(input, active() ? empty : value ?? true);
+      });
+      quickBar.append(button);
+      return { button, active };
+    });
     const collapseActions = createElement("div", null, "wfr-actions");
-    const resetFiltersButton = createElement("button", "重置筛选", "wfr-button");
-    resetFiltersButton.type = "button";
     const collapseButton = createElement("button", "收起筛选", "wfr-button");
     collapseButton.type = "button";
     collapseButton.setAttribute("aria-controls", controls.id);
-    collapseActions.append(resetFiltersButton, collapseButton);
+    collapseActions.append(collapseButton);
     controls.append(collapseActions);
     body.append(controls);
 
-    const prompt = createElement(
-      "p",
-      "请先设置至少一个筛选条件。",
-      "wfr-muted"
-    );
+    const prompt = createElement("p", null, "wfr-muted");
     prompt.setAttribute("role", "status");
     const paginationBar = createElement("div", null, "wfr-hygiene-bar");
     const paginationSummary = createElement("span", "", "wfr-muted");
@@ -2242,8 +2320,8 @@
     );
     const batchRemoveButton = createElement(
       "button",
-      "移除所选粉丝",
-      "wfr-button wfr-danger"
+      "预览移除",
+      "wfr-button wfr-primary"
     );
     selectCurrentPageButton.type = "button";
     clearSelectionButton.type = "button";
@@ -2294,16 +2372,17 @@
       }
     }
 
-    const thresholdError = "数量筛选条件必须是非负整数，请修改标出的输入框或留空。";
-
-    function invalidThreshold() {
-      let invalid = false;
-      for (const { input } of [statusesMax, statusesMin, followersMax, followersMin, friendsMax]) {
-        const bad = input.validity?.badInput || (input.value !== "" && normalizeHygieneThreshold(input.value) === null);
-        input.setAttribute("aria-invalid", String(bad));
-        if (bad) invalid = true;
+    function filterError() {
+      let error = "";
+      for (const { input } of [statusesMax, statusesMin, followersMax, followersMin, friendsMax, createdAfter, createdBefore]) {
+        const normalize = input.type === "date" ? normalizeHygieneDate : normalizeHygieneThreshold;
+        const bad = input.validity?.badInput || (input.value !== "" && normalize(input.value) === null);
+        if (input.getAttribute("aria-invalid") !== String(bad)) input.setAttribute("aria-invalid", String(bad));
+        if (bad && !error) error = input.type === "date"
+          ? "注册日期无效，请填写完整的年月日或留空。"
+          : "数量筛选条件必须是非负整数，请修改标出的输入框或留空。";
       }
-      return invalid;
+      return error;
     }
 
     function readFilters() {
@@ -2327,61 +2406,64 @@
       };
     }
 
-    // Human-readable description of the active criteria, derived from the live
-    // filter state; nothing internal leaks and nothing is persisted.
-    function describeActiveFilters(filters) {
-      const parts = [];
-      if (filters.query !== "") {
-        parts.push("关键词=" + filters.query);
-      }
-      if (filters.noteMode === "WITH_NOTE") parts.push("仅看有档案");
-      else if (filters.noteMode === "WITHOUT_NOTE") parts.push("仅看无档案");
-      if (filters.noteTag !== "") {
-        parts.push("标签=#" + filters.noteTag);
-      }
-      if (filters.ownerNotFollowing) parts.push("未关注 TA");
-      if (filters.statusesMax !== null) {
-        parts.push("公开微博≤" + String(filters.statusesMax));
-      }
-      if (filters.statusesMin !== null) {
-        parts.push("公开微博≥" + String(filters.statusesMin));
-      }
-      if (filters.followersMax !== null) {
-        parts.push("粉丝≤" + String(filters.followersMax));
-      }
-      if (filters.followersMin !== null) {
-        parts.push("粉丝≥" + String(filters.followersMin));
-      }
-      if (filters.friendsMax !== null) {
-        parts.push("关注≤" + String(filters.friendsMax));
-      }
-      if (filters.createdAfter !== null) {
-        parts.push("注册晚于 " + filters.createdAfter);
-      }
-      if (filters.createdBefore !== null) {
-        parts.push("注册早于 " + filters.createdBefore);
-      }
-      if (filters.unverified) parts.push("未认证");
-      if (filters.sourceCategories.length > 0) {
-        parts.push(
-          "来源=" +
-            filters.sourceCategories
-              .map((key) => followerSourceCategoryLabel(key))
-              .join("/")
-        );
-      }
-      return parts.join(" · ");
+    function canEditFilters(button) {
+      if (!panelRoot?.contains(button) || followerRemovalInFlight || batchStatus?.active ||
+          isFilterComposing()) return false;
+      if (isCurrentOwner(owner.uid)) return true;
+      showToolkitHome();
+      return false;
+    }
+
+    function setCriterion(input, value = "") {
+      if (input.type === "checkbox") input.checked = value === true;
+      else if (input === noteTag) renderNoteTagOptions(value);
+      else input.value = value;
+      renderResults(true);
     }
 
     function renderFilterBar(filters) {
-      const summary = describeActiveFilters(filters);
-      // ANY reads as one sentence rather than a chain of colons.
-      filterSummary.textContent =
-        summary === ""
-          ? "筛选条件：未设置"
-          : (filters.mode === "ANY" ? "匹配任一条件：" : "筛选条件：") + summary;
-      filterToggle.textContent =
-        filters.activeCount === 0 ? "设置筛选" : "修改筛选";
+      for (const { button, active } of quickFilters) {
+        button.setAttribute("aria-pressed", String(active()));
+      }
+      clearNode(filterSummary);
+      const matching = filters.mode === "ANY" ? "满足任一条件" : "满足全部条件";
+      filterSummary.append(createElement("span",
+        filters.sourceCategories.length > 1 ? matching + "，来源任选" : matching, "wfr-muted"));
+      function chip(text, input, empty) {
+        const button = createFriendNoteButton(text + " ×", "wfr-button wfr-hygiene-chip");
+        button.setAttribute("aria-label", "取消筛选 " + text);
+        const index = filterSummary.children.length;
+        button.addEventListener("click", () => {
+          if (!canEditFilters(button)) return;
+          setCriterion(input, empty);
+          const buttons = filterSummary.querySelectorAll("button");
+          (buttons[index - 1] || buttons[buttons.length - 1] || quickFilters[0].button).focus();
+        });
+        filterSummary.append(button);
+      }
+      if (filters.query) chip("关键词 " + filters.query, queryInput.input);
+      if (filters.noteMode !== "ALL") {
+        chip(filters.noteMode === "WITH_NOTE" ? "有友人档案" : "无友人档案", noteMode, "ALL");
+      }
+      if (filters.noteTag) chip("标签 #" + filters.noteTag, noteTag);
+      if (filters.ownerNotFollowing) chip("未关注 TA", ownerNotFollowing.input);
+      if (filters.unverified) chip("未认证", unverified.input);
+      for (const [label, key, field] of [
+        ["公开微博≤", "statusesMax", statusesMax],
+        ["公开微博≥", "statusesMin", statusesMin],
+        ["粉丝≤", "followersMax", followersMax],
+        ["粉丝≥", "followersMin", followersMin],
+        ["关注≤", "friendsMax", friendsMax],
+        ["注册晚于 ", "createdAfter", createdAfter],
+        ["注册早于 ", "createdBefore", createdBefore],
+      ]) {
+        if (filters[key] !== null) chip(label + filters[key], field.input);
+      }
+      for (const { key, input } of sourceInputs) {
+        if (input.checked) chip(key === FOLLOWER_SOURCE_UNKNOWN ? "来源未知" : "来源 " + followerSourceCategoryLabel(key), input);
+      }
+      resetFiltersButton.hidden = filters.activeCount === 0 && filters.mode === "ALL" &&
+        sortSelect.value === "SNAPSHOT" && !filterError();
       filterToggle.hidden = filtersExpanded;
       controls.hidden = !filtersExpanded;
       filterToggle.setAttribute("aria-expanded", String(filtersExpanded));
@@ -2410,10 +2492,8 @@
     function renderSelectionToolbar() {
       const active = document.activeElement;
       const batchActive = Boolean(batchStatus && batchStatus.active);
-      const busy =
-        followerRemovalInFlight || followerUpdateRunning || updateRunning;
-      selectionToolbar.hidden =
-        currentPageMatches.length === 0 && !batchActive;
+      const busy = followerRemovalInFlight || scanBlocked();
+      selectionToolbar.hidden = !batchActive && (currentPageMatches.length === 0 || batchConfirmation !== null);
       setToolkitClass(body, "wfr-body-flush", !selectionToolbar.hidden);
       selectionControls.hidden = batchActive;
       batchControls.hidden = !batchActive;
@@ -2513,23 +2593,32 @@
     // and are simply skipped; fewer than a full page is not an error.
     function selectCurrentPage() {
       if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+      if (isFilterComposing()) return;
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) {
         selectionMessage = "请等待当前移除操作完成。";
         renderSelectionToolbar();
         return;
       }
-      if (followerUpdateRunning || updateRunning) {
-        selectionMessage = "关系扫描进行中，暂时无法选择。";
+      if (scanBlocked()) {
+        selectionMessage = scanHint();
         renderSelectionToolbar();
         return;
       }
+      // A pending filter or another tab's note can bring different accounts
+      // onto this page. Select only those shown both before and after refresh.
+      const visibleBefore = new Set(eligibleVisibleUids());
       flushPendingFilterInput();
       invalidateBatchConfirmation();
       if (!refreshForSelection()) return;
       let refused = 0;
       let skipped = 0;
+      let newOnPage = 0;
       for (const uid of eligibleVisibleUids()) {
         if (selectedUids.has(uid)) continue;
+        if (!visibleBefore.has(uid)) {
+          newOnPage += 1;
+          continue;
+        }
         if (protectedReasons.has(uid)) {
           skipped += 1;
           continue;
@@ -2543,6 +2632,7 @@
         if (input) input.checked = true;
       }
       selectionMessage =
+        (newOnPage ? "名单已变化，未勾选新出现的 " + newOnPage + " 个账号。" : "") +
         (refused > 0
           ? "一次最多选择 " +
             String(FOLLOWER_BATCH_MAX_SELECTION) +
@@ -2577,8 +2667,8 @@
         renderSelectionToolbar();
         return;
       }
-      if (followerUpdateRunning || updateRunning) {
-        selectionMessage = "关系扫描进行中，暂时无法选择。";
+      if (scanBlocked()) {
+        selectionMessage = scanHint();
         renderSelectionToolbar();
         return;
       }
@@ -2620,7 +2710,9 @@
         "wfr-button"
       );
       refreshButton.type = "button";
-      refreshButton.addEventListener("click", () => void updateFollowersNow());
+      // A restored list blocks removals, but a scan is how it becomes usable.
+      refreshButton.disabled = scanning() || staleSnapshot;
+      refreshButton.addEventListener("click", updateSnapshot);
       container.append(refreshButton);
     }
 
@@ -2687,6 +2779,7 @@
           "wfr-button wfr-primary"
         );
         nextButton.type = "button";
+        nextButton.disabled = scanBlocked();
         nextButton.addEventListener("click", () => {
           fillSelection();
           showBatchConfirmation();
@@ -2717,77 +2810,116 @@
       return records;
     }
 
-    function showBatchConfirmation() {
+    function showBatchConfirmation({ notice = "", position = null, returnTop = body.scrollTop } = {}) {
+      function finishReview() {
+        renderSelectionToolbar();
+        body.scrollTop = returnTop;
+        // A note edit in another tab may remove every match and hide the bar.
+        if (!selectionToolbar.hidden) selectionCountNode.focus();
+        else if (!paginationBar.hidden) paginationSummary.focus();
+        else (filtersExpanded ? collapseButton : filterToggle).focus();
+      }
       if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+      if (isFilterComposing()) return;
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) {
         selectionMessage = "请等待当前移除操作完成。";
         renderSelectionToolbar();
         return;
       }
-      if (updateRunning || followerUpdateRunning) {
-        selectionMessage = "关系扫描进行中，暂时无法移除。";
-        renderSelectionToolbar();
-        return;
+      if (scanBlocked()) {
+        selectionMessage = scanHint();
+        return finishReview();
       }
       flushPendingFilterInput();
       dismissSingleConfirmation();
       // The list about to be reviewed is marked with the protection as it is
       // now, not as it was when the accounts were selected.
-      if (!refreshForSelection()) return;
+      if (!refreshForSelection()) return finishReview();
       const records = reconcileSelection();
-      renderSelectionToolbar();
       if (
         records.length === 0 ||
         records.length > FOLLOWER_BATCH_MAX_SELECTION
       ) {
-        return;
+        return finishReview();
       }
       const reviewedUids = records.map((record) => record.uid);
       const reviewedProtection = protectionSignature(reviewedUids);
       batchStatus = null;
       batchConfirmation = null;
       clearNode(batchPanel);
-      const confirmation = createElement(
-        "div",
-        null,
-        "wfr-removal-confirm"
+      const confirmation = createElement("div", null, "wfr-removal-confirm wfr-batch-preview");
+      const visible = new Set(currentPageMatches.map(({ record }) => record.uid));
+      const offPage = reviewedUids.filter((uid) => !visible.has(uid)).length;
+      const protectedCount = reviewedUids.filter((uid) => protectedReasons.has(uid)).length;
+      // Only the pauses between consecutive successes are predictable.
+      const seconds = Math.ceil((records.length - 1) * FOLLOWER_BATCH_REMOVE_DELAY_MS / 1000);
+      const wait = [
+        seconds >= 60 ? Math.floor(seconds / 60) + " 分" : "",
+        seconds % 60 ? seconds % 60 + " 秒" : "",
+      ].filter(Boolean).join(" ");
+      const facts = createElement("div", null, "wfr-preview-facts");
+      facts.id = "wfr-batch-removal-facts";
+      facts.append(
+        createElement("span", "本页 " + (records.length - offPage) + " 人"),
+        createElement("span", "其他页 " + offPage + " 人"),
+        createElement("span", wait ? "至少等待 " + wait : "无需间隔等待")
       );
-      confirmation.append(
-        createElement(
-          "h3",
-          "确认移除这 " + String(records.length) + " 个粉丝？"
-        ),
-        createElement(
-          "p",
-          "移除后，这些账号将不再是你的粉丝。",
-          "wfr-muted"
-        ),
-        createElement(
-          "p",
-          "操作将逐个进行，每次成功后约等待 3 秒。请保持本标签页在前台：切到后台后，浏览器可能延后计时，批量可能变慢。",
-          "wfr-muted"
-        ),
-        createElement(
-          "p",
-          "已选择账号（" + String(records.length) + "）",
-          "wfr-row"
-        )
-      );
+      const guidance = createElement("p", "当前账号 UID " + owner.uid + "。" +
+        (position ? "名单已更新，请重新核对。" : "请逐个核对昵称和 UID。") +
+        (wait ? "逐个移除，成功后间隔 " + FOLLOWER_BATCH_REMOVE_DELAY_MS / 1000 +
+          " 秒，另计请求耗时。请保持本页在前台。" : ""), "wfr-muted");
+      guidance.setAttribute("role", "status");
+      confirmation.append(createElement("h3", "移除预览 · " + records.length + " 个粉丝"), facts, guidance);
+      if (notice) {
+        const message = createElement("p", notice, "wfr-error");
+        message.setAttribute("role", "status");
+        confirmation.append(message);
+      }
       // Every selected account stays inspectable, but the list scrolls inside the
       // confirmation so the cancel/confirm controls stay on screen however many.
       const names = createElement("ul", null, "wfr-confirm-list");
       names.setAttribute("tabindex", "0");
       names.setAttribute("aria-label", "待移除的粉丝");
-      for (const record of records) {
+      for (const [index, record] of records.entries()) {
         const reason = protectedReasons.get(record.uid);
-        names.append(
-          createElement(
-            "li",
-            (record.screenName || record.uid) + (reason ? "（" + reason + "）" : "")
-          )
+        const name = record.screenName?.trim() || "昵称未知";
+        const row = createElement("li", null, "wfr-preview-account");
+        const identity = createElement("span", null, "wfr-preview-identity");
+        identity.append(
+          createElement("strong", name),
+          createElement("small", "UID " + record.uid, "wfr-hygiene-uid")
         );
+        if (reason) identity.append(createElement("span", reason, "wfr-hygiene-protected"));
+        const deselect = createFriendNoteButton("取消选择", "wfr-button wfr-preview-deselect");
+        deselect.setAttribute("aria-label", "取消选择 " + name + "，UID " + record.uid);
+        deselect.addEventListener("click", () => {
+          if (batchConfirmation !== confirmation || !panelRoot?.contains(confirmation) ||
+              followerRemovalInFlight || batchStatus?.active || isFilterComposing()) return;
+          if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+          // Keep the destructive action below the same list area when a row
+          // disappears, even as a short list contracts to its last account.
+          const nextPosition = {
+            index, scrollTop: names.scrollTop, bodyTop: body.scrollTop,
+            height: typeof getComputedStyle === "function" ? getComputedStyle(names).height : "",
+          };
+          invalidateBatchConfirmation();
+          selectedUids.delete(record.uid);
+          const input = cardSelectionInputs.get(record.uid);
+          if (input) input.checked = false;
+          selectionMessage = "";
+          // The old confirm button and the exact list it reviewed expire together.
+          if (selectedUids.size) {
+            showBatchConfirmation({ position: nextPosition, returnTop });
+          } else {
+            finishReview();
+          }
+        });
+        row.append(identity, deselect);
+        names.append(row);
       }
-      const warning = createElement("p", protectionNotice + "将修改真实微博关系，无法自动恢复。", "wfr-error");
+      const warning = createElement("p", protectionNotice +
+        (protectedCount ? "名单中有 " + protectedCount + " 个受保护账号，也将一并移除。" : "") +
+        "确认后将修改真实微博关系，以上账号将不再是你的粉丝，无法自动恢复。", "wfr-error");
       warning.id = "wfr-batch-removal-warning";
       confirmation.append(names, warning);
       const actions = createElement("div", null, "wfr-actions");
@@ -2799,11 +2931,12 @@
       );
       cancel.type = "button";
       confirm.type = "button";
-      confirm.setAttribute("aria-describedby", warning.id);
+      confirm.setAttribute("aria-describedby", facts.id + " " + warning.id);
       cancel.addEventListener("click", () => {
         if (batchConfirmation !== confirmation) return;
         invalidateBatchConfirmation();
         renderSelectionToolbar();
+        body.scrollTop = returnTop;
         // A filter change or a scan that started while the confirmation was open
         // can hide the toolbar or disable the button, and focusing either is a
         // no-op that drops focus to the body. The filter toggle and its collapse
@@ -2822,17 +2955,17 @@
           return;
         }
         if (
-          followerRemovalInFlight || followerUpdateRunning || updateRunning ||
+          followerRemovalInFlight || scanBlocked() ||
           (batchStatus && batchStatus.active)
         ) {
           invalidateBatchConfirmation();
           selectionMessage = "请等待当前操作完成后重新确认。";
-          renderSelectionToolbar();
-          return;
+          return finishReview();
         }
         if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+        if (isFilterComposing()) return;
         flushPendingFilterInput();
-        if (!refreshForSelection()) return;
+        if (!refreshForSelection()) return finishReview();
         const currentRecords = reconcileSelection();
         if (
           batchConfirmation !== confirmation ||
@@ -2843,14 +2976,14 @@
         ) {
           invalidateBatchConfirmation();
           selectionMessage = "选择或账号状态已变化，请重新确认。";
-          showBatchConfirmation();
+          showBatchConfirmation({ notice: selectionMessage, returnTop });
           renderSelectionToolbar();
           return;
         }
         if (protectionSignature(reviewedUids) !== reviewedProtection) {
           invalidateBatchConfirmation();
           selectionMessage = "名单中有账号的友人档案或关注状态已变化，请重新核对后确认。";
-          showBatchConfirmation();
+          showBatchConfirmation({ notice: selectionMessage, returnTop });
           renderSelectionToolbar();
           return;
         }
@@ -2863,9 +2996,18 @@
       confirmation.append(actions);
       batchPanel.append(confirmation);
       batchConfirmation = confirmation;
+      renderSelectionToolbar();
       // Deliberate navigation for an explicit action, never a side effect of
       // selecting a card: the confirmation and the later progress/stop control
       // both live here.
+      if (position) {
+        if (position.height) names.style.height = position.height;
+        body.scrollTop = position.bodyTop;
+        names.scrollTop = position.scrollTop;
+        const row = names.children[Math.min(position.index, records.length - 1)];
+        row.querySelector("button").focus({ preventScroll: true });
+        return;
+      }
       if (typeof batchPanel.scrollIntoView === "function") {
         batchPanel.scrollIntoView({ block: "nearest" });
       }
@@ -2899,6 +3041,8 @@
     async function beginBatchRemoval(records) {
       let logFailures = 0;
       const stopController = new AbortController();
+      const lockedControls = [...filterInputs, ...filterSummary.querySelectorAll("button")]
+        .filter((control) => !control.disabled);
       batchStatus = {
         stopController,
         active: true,
@@ -2910,7 +3054,7 @@
       };
       setPanelExitLocked(true);
       try {
-        for (const input of filterInputs) input.disabled = true;
+        for (const control of lockedControls) control.disabled = true;
         renderSelectionToolbar();
         renderPaginationState();
         renderBatchPanel();
@@ -2946,11 +3090,11 @@
       } finally {
         clearStalledRequestWatch();
         batchStatus.active = false;
-        for (const input of filterInputs) input.disabled = false;
+        for (const control of lockedControls) control.disabled = false;
         syncPresetButtons();
         setPanelExitLocked(false);
       }
-      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+      if (!panelRoot?.contains(body) || !isCurrentOwner(owner.uid)) return showToolkitHome();
       // Redraw from the first page: the accounts just removed drop out of the
       // list and the next candidates move up, ready for another batch.
       const focusWasInBatchControls = batchControls.contains(document.activeElement);
@@ -2966,6 +3110,8 @@
 
     function renderResults(resetPage, notes) {
       if (followerRemovalInFlight || (batchStatus && batchStatus.active)) return;
+      if (!panelRoot?.contains(body)) return;
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
       clearPendingFilterInput();
       dismissSingleConfirmation();
       invalidateBatchConfirmation();
@@ -2995,7 +3141,11 @@
       // A card that was just removed keeps saying so until the list is next
       // redrawn; from then on it is one of the hidden ones.
       refreshProtection(notes || loadFriendNotesState(owner.uid));
-      const invalid = invalidThreshold();
+      for (const field of textFilters) {
+        // A partially entered number also reports an empty string.
+        field.rendered = field.input.validity?.badInput ? null : field.input.value;
+      }
+      const invalid = filterError();
       const result = filterFollowerSnapshot(snapshot, invalid ? {} : readFilters(), notedUidsSnapshot);
       const matches = sortHygieneMatches(
         result.matches.filter((match) => !successfullyRemovedUids.has(match.record.uid)),
@@ -3016,8 +3166,9 @@
             (hiddenCount > 0
               ? "（另有 " + String(hiddenCount) + " 个已移除，不再列出）"
               : ""));
-      renderFilterBar(result.filters);
-      prompt.textContent = invalid ? thresholdError : "请先设置至少一个筛选条件。";
+      syncCurrentPreset();
+      renderFilterBar(invalid ? normalizeHygieneFilters(readFilters()) : result.filters);
+      prompt.textContent = invalid || "点选上方条件查看匹配的粉丝。筛选不会自动勾选账号。";
       prompt.className = invalid ? "wfr-error" : "wfr-muted";
       prompt.hidden = result.filters.activeCount !== 0;
       if (result.filters.activeCount === 0) {
@@ -3086,36 +3237,40 @@
     clearSelectionButton.addEventListener("click", () => {
       if (
         (batchStatus && batchStatus.active) ||
-        followerRemovalInFlight || followerUpdateRunning || updateRunning
+        followerRemovalInFlight || scanBlocked()
       ) {
         return;
       }
       clearSelection();
       renderSelectionToolbar();
     });
-    stopBatchButton.addEventListener("click", () => {
-      if (batchStatus === null || !batchStatus.active) return;
+    function stopRemovalBatch() {
+      if (!batchStatus?.active || batchStatus.stopRequested) return;
       batchStatus.stopController.abort();
       batchStatus.stopRequested = true;
       renderSelectionToolbar();
-    });
-    batchRemoveButton.addEventListener("click", showBatchConfirmation);
+    }
+    stopBatchButton.addEventListener("click", stopRemovalBatch);
+    batchRemoveButton.addEventListener("click", () => showBatchConfirmation());
 
     // Expanding or collapsing is pure view state: it never refilters, never
     // fetches and never writes.
     filterToggle.addEventListener("click", () => {
       filtersExpanded = true;
+      renderNoteTagOptions(noteTag.value);
       renderFilterBar(normalizeHygieneFilters(readFilters()));
       (presetSelect.disabled ? collapseButton : presetSelect).focus();
     });
     resetFiltersButton.addEventListener("click", () => {
-      if (batchStatus && batchStatus.active) return;
+      if (!canEditFilters(resetFiltersButton)) return;
       applyFilters(normalizeHygieneFilters({}));
       sortSelect.value = "SNAPSHOT";
       presetSelect.value = "";
+      presetName.value = "";
       presetStatus.textContent = "";
       syncPresetButtons();
       renderResults(true);
+      quickFilters[0].button.focus();
     });
     collapseButton.addEventListener("click", () => {
       filtersExpanded = false;
@@ -3129,8 +3284,8 @@
       syncPresetButtons();
       const chosen = presets.find((preset) => preset.name === presetSelect.value);
       if (!chosen || (batchStatus && batchStatus.active)) return;
-      if (chosen.invalidThreshold) {
-        presetStatus.textContent = "方案中的数量筛选条件无效，未应用此方案。";
+      if (chosen.invalidBounds) {
+        presetStatus.textContent = "方案中的数量或注册日期无效，未应用此方案。";
         presetSelect.value = "";
         syncPresetButtons();
         return;
@@ -3195,8 +3350,9 @@
         presetStatus.textContent = "请填写不超过 " + FOLLOWER_HYGIENE_PRESET_NAME_MAX + " 个字的方案名称。";
         return;
       }
-      if (invalidThreshold()) {
-        presetStatus.textContent = thresholdError;
+      const invalid = filterError();
+      if (invalid) {
+        presetStatus.textContent = invalid;
         return;
       }
       const filters = normalizeHygieneFilters(readFilters());
@@ -3242,8 +3398,14 @@
             }, 160);
           }, clearPendingFilterInput)
         : null;
+      const field = composing ? { input, composing, rendered: null } : null;
+      if (field) textFilters.push(field);
       input.addEventListener("change", (event) => {
         if (event.isComposing || composing?.()) return;
+        // Blur fires change between pressing a chip and its click. Rebuilding
+        // already rendered results here would detach the pressed button.
+        if (field && filterInputTimer === null && !input.validity?.badInput &&
+            field.rendered === input.value) return;
         clearPendingFilterInput();
         renderResults(true);
       });
@@ -3251,6 +3413,10 @@
     // Disabled together with the filters while a batch runs, but they are not
     // filters themselves and must not trigger a re-filter on their own.
     filterInputs.push(
+      ...tagPicker.controls,
+      ...quickFilters.map(({ button }) => button),
+      filterToggle,
+      collapseButton,
       presetSelect,
       presetName,
       presetSave,
@@ -3259,11 +3425,12 @@
       removalLogButton
     );
     captureHygieneViewState = () => {
-      // Browsers expose incomplete numbers (e.g. "-") as an empty value.
+      // Browsers expose incomplete numbers and dates as an empty value.
       // Rebuilding the form would silently turn them into unlimited filters.
-      const unfinished = filterInputs.find((input) => input.type === "number" && input.validity?.badInput);
+      const unfinished = filterInputs.find((input) => input.validity?.badInput);
       if (unfinished) {
         filtersExpanded = true;
+        renderNoteTagOptions(noteTag.value);
         renderResults(true);
         unfinished.focus();
         return null;
@@ -3274,6 +3441,10 @@
         snapshotToken: JSON.stringify(snapshot),
         removalResults: { successfullyRemovedUids, messages: removalMessages },
         filters: readFilters(),
+        tagLookup: tagPicker.view,
+        preset: presetSelect.value,
+        presetName: presetName.value,
+        draftPreset: presets.find((entry) => entry.name === presetName.value.trim()),
         sort: sortSelect.value,
         page: currentPage,
         scrollTop: Number(body.scrollTop) || 0,
@@ -3281,11 +3452,50 @@
         selectedUids: [...selectedUids],
       };
     };
+
+    function reloadHygiene() {
+      if (isFilterComposing() || panelExitLocked || followerRemovalInFlight || !panelRoot?.contains(body)) return;
+      if (!isCurrentOwner(owner.uid)) return showToolkitHome();
+      const saved = captureHygieneViewState();
+      if (saved) showFollowerHygiene(saved);
+    }
+    watchRelationshipPanel(body, owner.uid, reloadHygiene, true);
+    relationshipPanel.stopRemovalBatch = stopRemovalBatch;
+    // A manual scan can run behind the menu, or an automatic one can start
+    // while a list is open. Never carry a confirmation over a task boundary.
+    relationshipPanel.onScanChange = () => {
+      if (wasScanning === scanning() || !body.contains(scanNotice)) return;
+      wasScanning = scanning();
+      dismissSingleConfirmation();
+      invalidateBatchConfirmation();
+      if (!wasScanning) {
+        const fresh = loadFollowerState(owner.uid);
+        staleSnapshot = !fresh.ok || (fresh.raw !== loaded.raw &&
+          JSON.stringify(fresh.state.latestSnapshot) !== JSON.stringify(snapshot));
+      }
+      renderScanNotice();
+      refreshVisibleCards();
+      renderSelectionToolbar();
+      if (batchStatus) renderBatchPanel();
+    };
     if (restoredView !== null) {
       if (isPlainObject(restoredView.filters)) {
         // These are the same tab's input values, including any errors that
         // must still prevent removal when returning from the log.
         applyFilters(restoredView.filters);
+      }
+      tagPicker.restore(restoredView.tagLookup);
+      const draftName = restoredView.presetName || "";
+      const currentPreset = presets.find((entry) => entry.name === draftName.trim());
+      // Keep the pre-navigation baseline, including an unused draft name.
+      // Reloading the options alone would make a concurrent save look reviewed.
+      if (draftName && JSON.stringify(currentPreset) !== JSON.stringify(restoredView.draftPreset)) {
+        if (storedPresets.ok) {
+          presetStatus.textContent = "另一个标签页已更改同名方案。已保留筛选条件，请核对后重新填写方案名称。";
+        }
+      } else {
+        presetName.value = draftName;
+        presetSelect.value = restoredView.preset || "";
       }
       if (
         typeof restoredView.sort === "string" &&

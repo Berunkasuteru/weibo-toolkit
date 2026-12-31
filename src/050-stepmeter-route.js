@@ -116,12 +116,35 @@
     return usageLocalDateKey(date.getTime());
   }
 
+  // Storage keeps IDs for its latest date only. After a clock change or an
+  // import from another time zone, project the local day without moving that
+  // date backwards on disk. Archived counts cannot tell us which IDs overlap.
+  const ARCHIVED_USAGE_COUNT = Symbol("archivedUsageCount");
+
+  function usageForLocalDay(state, date, now, previousDay) {
+    if (!state) return emptyUsageState(date);
+    if (state.currentDay.date <= date) return rollUsageStateToDate(state, date, now);
+    const local = emptyUsageState(date);
+    local.currentDay.activeSeconds = state.days[date]?.activeSeconds || 0;
+    local[ARCHIVED_USAGE_COUNT] = state.days[date]?.uniquePosts || 0;
+    if (previousDay?.date === date) local.currentDay.uniquePostIds = previousDay.uniquePostIds;
+    const cutoff = usageRetentionCutoff(now);
+    for (const [key, value] of Object.entries(state.days)) {
+      if (key >= cutoff && key < date) local.days[key] = value;
+    }
+    return local;
+  }
+
+  function usageTodayPostCount(state) {
+    return Math.max(state[ARCHIVED_USAGE_COUNT] || 0, state.currentDay.uniquePostIds.length);
+  }
+
   function deriveUsageHistorySummary(state) {
     const todayKey = state.currentDay.date;
     const todayEntry = {
       date: todayKey,
       activeSeconds: state.currentDay.activeSeconds,
-      uniquePosts: state.currentDay.uniquePostIds.length,
+      uniquePosts: usageTodayPostCount(state),
     };
     const historyDays = Object.entries(state.days)
       .map(([date, day]) => ({
@@ -158,33 +181,16 @@
     return USAGE_STORAGE_PREFIX + ownerUid;
   }
 
-  function loadUsageState(ownerUid, nowValue = Date.now()) {
+  function loadUsageState(ownerUid, nowValue = Date.now(), localDay = null) {
     const dateKey = usageLocalDateKey(nowValue);
     if (dateKey === null) return { ok: false, failureKind: "STORAGE_ERROR" };
-    try {
-      const raw = GM_getValue(usageStorageKey(ownerUid), null);
-      if (raw === null || typeof raw === "undefined") {
-        return { ok: true, state: emptyUsageState(dateKey), raw: null };
-      }
-      if (typeof raw !== "string") {
-        return { ok: false, failureKind: "STORAGE_ERROR" };
-      }
-      const parsed = JSON.parse(raw);
-      if (!isValidUsageState(parsed)) {
-        return { ok: false, failureKind: "STORAGE_ERROR" };
-      }
-      return {
-        ok: true,
-        state: rollUsageStateToDate(parsed, dateKey, nowValue),
-        raw,
-      };
-    } catch (error) {
-      return {
-        ok: false,
-        failureKind: "STORAGE_ERROR",
-        errorName: error && error.name ? String(error.name) : "Error",
-      };
+    const loaded = loadUsageStateForBackup(ownerUid);
+    if (!loaded.ok) return loaded;
+    let state = loaded.state;
+    if (localDay && (usagePending.activeSeconds > 0 || usagePending.postIds.size)) {
+      state = mergeUsageActivity(state, localDay, usagePending, nowValue).state;
     }
+    return { ok: true, state: usageForLocalDay(state, dateKey, nowValue, localDay), raw: loaded.raw };
   }
 
   function persistUsageState(ownerUid, state, previousRaw) {
@@ -210,7 +216,7 @@
       if (actual !== previousRaw) return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
       return { ok: false, failureKind: "PERSISTENCE_ERROR", errorName: writeError?.name };
     } catch (error) {
-      return { ok: false, failureKind: "PERSISTENCE_ERROR", errorName: error?.name, unverifiedRaw: raw };
+      return { ok: false, failureKind: "PERSISTENCE_ERROR", errorName: error?.name, unverified: true };
     }
   }
 
@@ -342,6 +348,45 @@
     };
   }
 
+  function usageDayRecord(state, date) {
+    return state?.currentDay.date === date ? state.currentDay : state?.days[date];
+  }
+
+  // Another tab may have added posts or seconds after a failed readback.
+  // Within a generation both grow monotonically. If the attempted totals are
+  // still present, count only later activity; otherwise retry the full delta.
+  function mergeUsageActivity(stored, day, pending, now) {
+    const date = day.date;
+    const previous = usageDayRecord(stored, date);
+    const attempt = pending.unverified;
+    let seconds = pending.activeSeconds;
+    if (attempt && previous && previous.activeSeconds >= attempt.total) {
+      const ids = stored.currentDay.date === date && new Set(previous.uniquePostIds);
+      if (!ids || attempt.posts.every((id) => ids.has(id))) {
+        seconds = Math.max(0, seconds - attempt.seconds);
+      }
+    }
+    let state = stored || emptyUsageState(date);
+    if (state.currentDay.date <= date) {
+      state = rollUsageStateToDate(state, date, now);
+      state = mergeUsagePendingIntoState(state, seconds, pending.postIds);
+    } else if (date >= usageRetentionCutoff(now)) {
+      // Only a lower bound is known once another tab has archived the IDs.
+      const days = { ...state.days };
+      days[date] = {
+        activeSeconds: Math.min(86400, (previous?.activeSeconds || 0) + seconds),
+        uniquePosts: Math.max(previous?.uniquePosts || 0, day.uniquePostIds.length),
+      };
+      const keys = Object.keys(days);
+      if (keys.length > USAGE_RETENTION_DAYS) {
+        const oldest = keys.sort()[0];
+        if (oldest < date) delete days[oldest];
+      }
+      state = { ...state, days };
+    }
+    return { state: rollUsageStateToDate(state, usageLocalDateKey(now), now), seconds };
+  }
+
   async function flushUsageState() {
     if (usageFlushInFlight !== null) return await usageFlushInFlight;
     if (usagePreviewOwnerUid !== null && usagePreviewOwnerUid === usageRuntimeOwnerUid) {
@@ -369,37 +414,19 @@
       // captured above, even when this lock is granted after midnight.
       const loaded = loadUsageStateForBackup(ownerUid);
       if (!loaded.ok) return loaded;
-      // IDs already merge as a set. Seconds are additive: if readback was
-      // unavailable, consume only the interval now verified on disk.
-      if (pending.unverified?.raw === loaded.raw) {
-        pending.activeSeconds = Math.max(0, pending.activeSeconds - pending.unverified.seconds);
-      }
-      pending.unverified = null;
       const now = Date.now();
-      const today = usageLocalDateKey(now);
-      let state = loaded.state || emptyUsageState(pendingDate);
-      if (state.currentDay.date <= pendingDate) {
-        state = rollUsageStateToDate(state, pendingDate, now);
-        state = mergeUsagePendingIntoState(state, pending.activeSeconds, pending.postIds);
-      } else if (pendingDate >= usageRetentionCutoff(now)) {
-        // Another tab archived the day. Only counts survive, so two sets
-        // cannot be unioned exactly. Keep the known lower bound rather than
-        // double-counting a post both tabs saw.
-        const archived = state.days[pendingDate];
-        state.days[pendingDate] = {
-          activeSeconds: Math.min(86400, (archived?.activeSeconds || 0) + pending.activeSeconds),
-          uniquePosts: Math.max(archived?.uniquePosts || 0, day.uniquePostIds.length),
-        };
-      }
-      const written = persistUsageState(ownerUid, rollUsageStateToDate(state, today, now), loaded.raw);
-      if (written.unverifiedRaw) {
-        pending.unverified = { raw: written.unverifiedRaw, seconds: pending.activeSeconds };
-      }
+      const { state, seconds } = mergeUsageActivity(loaded.state, day, pending, now);
+      const written = persistUsageState(ownerUid, state, loaded.raw);
+      pending.activeSeconds = seconds;
+      const target = usageDayRecord(state, pendingDate);
+      pending.unverified = written.unverified && seconds > 0 && target
+        ? { seconds, total: target.activeSeconds, posts: [...pending.postIds] }
+        : null;
       if (written.ok && usageRuntimeOwnerUid === ownerUid && usagePending === pending) {
         // Adopt the new day and consume the deltas together, before yielding.
         pending.activeSeconds = 0;
         pending.postIds.clear();
-        usageState = written.state;
+        usageState = usageForLocalDay(state, usageLocalDateKey(now), now, day);
       }
       return written;
     });
@@ -990,6 +1017,7 @@
   }
 
   function syncPageRouteFeatures() {
+    syncRelationshipOwner();
     maybeNormalizeHomeToLatest();
     syncSidebarCards();
     installLatestFeedRecommendationFilter();

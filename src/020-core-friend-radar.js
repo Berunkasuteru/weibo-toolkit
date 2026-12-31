@@ -3,7 +3,7 @@
   const REQUEST_DELAY_MS = 750;
   const OBJECT_URL_REVOKE_DELAY_MS = 1000;
   const MAX_REQUESTS = 500;
-  const APP_VERSION = "0.14.2";
+  const APP_VERSION = "0.15.0";
   const SCHEMA_VERSION = 1;
   const STORAGE_PREFIX = "weiboToolkit.friendRadar.v1.";
   const FOLLOWER_SNAPSHOT_SCHEMA_VERSION = 1;
@@ -112,6 +112,23 @@
   const PROFILE_EXTRAS_ID = "wfr-profile-extras";
   const WEIBO_MAIN_ORIGIN = "https://weibo.com";
   const AUTO_CHANGELOG_FROM_VERSION = "0.8.1";
+  const NEW_YEAR_GREETING_VERSION = "0.15.0";
+  // Local time; the window runs past the 2027 Spring Festival.
+  const NEW_YEAR_GREETING_END = new Date(2027, 2, 1).getTime();
+  const NEW_YEAR_CAT = [
+    "　　　　　　 　 _y'\"￣￣￣￣｀＞'\"￣￣〉",
+    "　<´￣￣∨´: : : : : : : : : : : : : : :.＼三〈",
+    "　 ∨￣｀７: : : : : : : : : : : : ＼: : : :.:.∨j{’",
+    "　　∨ｲ_/: : : : : : : : : :ﾊ: : : : :＼ : :.:.|八",
+    ".　　 }从: : : : : :.＿＿/ .!ﾊ ＿＿ヾ: :.|ﾍ.i",
+    ".　　 |: :.!: :.＞'\"　rﾍ　｀ヽ〈　　爪 ｀ヽ!:.:.|",
+    ".　　 |: ∧:.｀ー──一'\"　｀ー─一''ﾉ∨",
+    ".　　 |: ::∧: :.i.:|　　　(＿人＿)　 .／￣ ヽ",
+    ".　　 |:.:/:∧: | ﾄ-z イ￣｀ヽ＿ イ{　　 　 .}",
+    ".　　 Ⅳ从人ﾚﾍ∧　　　　.}　　　廴＿_,ノ",
+    "　 　 　 　 　 　/　廴＿_,ノ 　 　　|",
+    ".　　　　 　 　 /　　　　　　　 　 　.|",
+  ].join("\n");
   const PROFILE_TAB_LABELS = Object.freeze([
     "精选",
     "微博",
@@ -120,6 +137,28 @@
     "相册",
   ]);
   const CHANGELOG_BY_VERSION = Object.freeze({
+    "0.15.0": Object.freeze({
+      added: Object.freeze([
+        "关系时间线合并同一 UID 的关系雷达与粉丝变化记录，按观察时间排列并标明来源",
+        "本次更新按账号汇总，可搜索曾用名、筛选有档案的人，再查看完整时间线或编辑档案",
+        "全局搜索合并关注、粉丝、历史事件与友人档案，可按 UID、昵称、备注和标签查找",
+        "粉丝体检新增快捷条件和可移除的筛选标签，批量预览可逐人核对 UID、取消选择并查看预计等待时间",
+        "恢复备份前可按 UID 核对友人档案的增删、备注和标签差异，私人内容默认收起",
+      ]),
+      improved: Object.freeze([
+        "更新整体配色与版式，关注用蓝色、粉丝用紫色标示，名单以细线分隔",
+        "首页展示首次使用提示、正在进行的更新和本页最近一次手动更新摘要",
+        "关注名单、关系事件、粉丝变化和友人档案采用紧凑布局，支持按历史昵称查找",
+        "关系概览可直接筛选互关或单向关注，历史统计默认收起",
+        "移除内容重复的「查看状态」页，相关信息可在首页、关系概览和更新结果中查看",
+        "其他标签页更新数据后，首页和未读数同步刷新，已打开的名单可保留筛选并手动刷新",
+        "手动更新显示已用时间，收起后可从右下角直接回到进度页",
+      ]),
+      fixed: Object.freeze([
+        "部分关系数据无法读取时提示记录可能不完整，从时间线返回时保留列表位置和操作焦点",
+        "切换账号或其他标签页恢复备份后，重新核对事件身份和档案版本，避免旧页面改动新记录",
+      ]),
+    }),
     "0.14.2": Object.freeze({
       added: Object.freeze([
         "为 Greasy Fork 提供简体中文脚本名称、简介和使用说明",
@@ -466,10 +505,7 @@
 
   let updateRunning = false;
   let automaticUpdateOwnerUid = null;
-  let radarCancelRequested = false;
   let followerUpdateRunning = false;
-  let followerCancelRequested = false;
-  let allCancelRequested = false;
   let privateMessageExportInFlight = false;
   let beforeUnloadGuardInstalled = false;
   // A manual scan in this tab, so its progress panel can be reopened after it
@@ -499,6 +535,7 @@
     );
   }
   let panelRoot = null;
+  let panelCache = null;
   let panelSizeFixed = false;
   let panelReturnFocus = null;
   let panelHeaderButtons = [];
@@ -1224,27 +1261,50 @@
     return storedEventsError(state.events, isValidStoredEvent, "INVALID_STATE");
   }
 
+  function invalidatePanelState(domain) {
+    if (!panelCache) return;
+    panelCache[domain] = null;
+    if (domain !== "notes") {
+      panelCache.facts = null;
+      panelCache.rows = null;
+    }
+  }
+
+  // Keep at most one validated string per domain during a panel visit.
+  // Every caller still reads GM storage, including inside write locks. The
+  // parsed states are read-only, and all edits construct replacement states.
+  function readPanelState(domain, ownerUid, raw, parse) {
+    const saved = panelCache?.[domain];
+    if (saved && saved.state.ownerUid === ownerUid && saved.raw === raw) return saved;
+    invalidatePanelState(domain);
+    const loaded = parse(raw, ownerUid);
+    if (panelCache && loaded.ok) panelCache[domain] = loaded;
+    return loaded;
+  }
+
+  function radarStateFromRaw(raw, ownerUid) {
+    if (raw === null) return { ok: true, state: emptyState(ownerUid), raw: null };
+    if (typeof raw !== "string") {
+      return { ok: false, failureKind: "STORAGE_ERROR", reason: "STATE_NOT_STRING" };
+    }
+    const state = JSON.parse(raw);
+    const error = radarStateError(state, ownerUid);
+    if (error) {
+      return {
+        ok: false,
+        failureKind: "STORAGE_ERROR",
+        reason: error === "INVALID_STATE" ? "STATE_SCHEMA_INVALID" : error,
+      };
+    }
+    return { ok: true, state, raw };
+  }
+
   function loadState(ownerUid) {
     try {
-      const key = storageKey(ownerUid);
-      const raw = GM_getValue(key, null);
-      if (raw === null || typeof raw === "undefined") {
-        return { ok: true, state: emptyState(ownerUid), raw: null };
-      }
-      if (typeof raw !== "string") {
-        return { ok: false, failureKind: "STORAGE_ERROR", reason: "STATE_NOT_STRING" };
-      }
-      const state = JSON.parse(raw);
-      const error = radarStateError(state, ownerUid);
-      if (error) {
-        return {
-          ok: false,
-          failureKind: "STORAGE_ERROR",
-          reason: error === "INVALID_STATE" ? "STATE_SCHEMA_INVALID" : error,
-        };
-      }
-      return { ok: true, state, raw };
+      const raw = GM_getValue(storageKey(ownerUid), null);
+      return readPanelState("radar", ownerUid, raw ?? null, radarStateFromRaw);
     } catch (error) {
+      invalidatePanelState("radar");
       return {
         ok: false,
         failureKind: "STORAGE_ERROR",
@@ -1627,7 +1687,7 @@
     );
     if (!committed.ok) return committed;
     const prepared = committed.prepared;
-    if (activeProfileContext) setTimeout(() => refreshActiveProfile(uidResult.uid), 0);
+    notifyScanCommit(uidResult.uid);
 
     return {
       ok: true,

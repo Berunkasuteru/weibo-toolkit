@@ -106,6 +106,104 @@ async function midnightDisplay() {
   }
 }
 
+async function localDateBehindStorage() {
+  const v = meter();
+  const tomorrow = { date: NEXT, activeSeconds: 720, uniquePostIds: ["Later1"] };
+  const days = {};
+  for (let i = 1; i <= 90; i++) {
+    const date = new Date(Date.UTC(2026, 9, 6 - i)).toISOString().slice(0, 10);
+    days[date] = { activeSeconds: 60, uniquePosts: 1 };
+  }
+  v.browser.storage.set(KEY, JSON.stringify({ version: 1, currentDay: tomorrow, days }));
+  assert(v.p.start().ok, "a backup from a later local date can start tracking");
+  v.p.showUsageStatistics();
+  const today = () => v.document.body.querySelector(".wfr-kv-group").textContent;
+  assert(today().includes("0 条不同微博"), "a later date is never displayed as today");
+  v.advance(5000);
+  assert(await v.p.runUsageHeartbeat() && await v.p.recordQualifiedUsagePost("Local1"),
+    "the local date can accumulate activity while a later date is stored");
+  assert((await v.p.flushUsageState()).ok, "an already full archive accepts a local day");
+  await v.p.recordQualifiedUsagePost("Local2");
+  await v.p.flushUsageState();
+  const stored = v.stored();
+  assert(JSON.stringify(stored.currentDay) === JSON.stringify(tomorrow) &&
+    stored.days[DAY].activeSeconds === 5 && stored.days[DAY].uniquePosts === 2 &&
+    Object.keys(stored.days).length === 90, "local increments preserve the later day and its exact IDs");
+  v.p.showUsageStatistics();
+  assert(today().includes("2 条不同微博"), "the projected date uses its own count");
+  v.advance(12000);
+  assert(await v.p.ensureUsageCurrentDay() && v.p.usage().currentDay.uniquePostIds.join() === "Later1",
+    "the original IDs return when the clock catches up");
+  await v.p.runUsageHeartbeat();
+  await v.p.recordQualifiedUsagePost("Later2");
+  v.advance(-15000);
+  assert(await v.p.ensureUsageCurrentDay(), "a clock rollback can return to a previously archived date");
+  assert(v.stored().currentDay.activeSeconds === 732 && v.stored().currentDay.uniquePostIds.join() === "Later1,Later2",
+    "unflushed seconds and new IDs stay on their original date across a clock rollback");
+  v.p.showUsageStatistics();
+  assert(today().includes("2 条不同微博"), "count-only archives survive a second visit");
+  const reopened = meter(v.browser);
+  reopened.advance(20000);
+  assert(reopened.p.start().ok && reopened.p.usage().currentDay.uniquePostIds.join() === "Later1,Later2",
+    "both original and newly recorded IDs survive a reload on the stored date");
+}
+
+async function reopenedUsagePanel() {
+  const a = meter();
+  const b = meter(a.browser);
+  a.p.start();
+  b.p.start();
+  b.p.showCorner();
+  await a.p.recordQualifiedUsagePost("Shared1");
+  await a.p.flushUsageState();
+  for (const post of ["Shared1", "Local01"]) await b.p.recordQualifiedUsagePost(post);
+  await a.p.recordQualifiedUsagePost("Remote1");
+  await a.p.flushUsageState();
+  b.p.showUsageStatistics();
+  const today = () => b.document.body.querySelector(".wfr-kv-group").textContent;
+  assert(today().includes("3 条不同微博") &&
+    b.document.body.querySelector(".wfr-usage-corner").textContent.endsWith("3 条") &&
+    a.stored().currentDay.uniquePostIds.length === 2,
+    "opening the panel combines fresh storage with unflushed local posts without writing");
+  b.p.disable();
+  await b.p.flushUsageState();
+  await a.p.recordQualifiedUsagePost("Remote2");
+  await a.p.flushUsageState();
+  b.p.showUsageStatistics();
+  assert(today().includes("4 条不同微博"), "paused tracking still shows another tab's latest counts");
+}
+
+async function unverifiedWriteAcrossTabs() {
+  for (const dropped of [false, true]) {
+    const a = meter();
+    const b = meter(a.browser);
+    a.browser.storage.set(KEY, JSON.stringify({
+      version: 1, currentDay: { date: DAY, activeSeconds: 10, uniquePostIds: [] }, days: {},
+    }));
+    a.p.start();
+    b.p.start();
+    a.advance(10000);
+    await a.p.runUsageHeartbeat();
+    a.browser.writeBehavior = () => {
+      a.browser.failRead = (key) => key === KEY;
+      return dropped ? "drop" : undefined;
+    };
+    assert(!(await a.p.flushUsageState()).ok, "the first write could not be verified");
+    a.browser.writeBehavior = a.browser.failRead = null;
+    await b.p.recordQualifiedUsagePost("Remote1");
+    await b.p.flushUsageState();
+    a.p.showUsageStatistics();
+    assert(a.p.usage().currentDay.activeSeconds === 20 &&
+      a.document.body.querySelector(".wfr-kv-group").textContent.includes("约 0 分钟"),
+      "the pending ten seconds are not shown twice after another tab writes");
+    a.advance(2000);
+    await a.p.runUsageHeartbeat();
+    await a.p.flushUsageState();
+    assert(a.stored().currentDay.activeSeconds === 22 && a.stored().currentDay.uniquePostIds.join() === "Remote1",
+      "another tab's post does not cause a lost acknowledgment to duplicate or drop seconds");
+  }
+}
+
 async function delayedMidnightFlush() {
   const v = meter();
   v.p.start();
@@ -233,10 +331,16 @@ async function failedGenerationReadPreservesPending() {
 async function clearingAndSignOut() {
   const a = meter();
   const b = meter(a.browser);
+  const c = meter(a.browser);
   a.p.start();
   b.p.start();
+  c.p.start();
   await b.p.recordQualifiedUsagePost("Before");
+  await c.p.recordQualifiedUsagePost("Before");
   assert((await a.p.clearUsageStatisticsForOwner(OWNER)).ok, "statistics cleared");
+  c.p.showCorner();
+  assert(c.document.body.querySelector(".wfr-usage-corner").textContent.endsWith("0 条"),
+    "opening the corner after a remote clear discards stale pending posts");
   await b.p.flushUsageState();
   assert(b.stored() === null, "clearing even an empty store invalidates old pending data");
   await b.p.recordQualifiedUsagePost("After");
@@ -320,6 +424,9 @@ async function visibleCards() {
 (async () => {
   await midnight();
   await midnightDisplay();
+  await localDateBehindStorage();
+  await reopenedUsagePanel();
+  await unverifiedWriteAcrossTabs();
   await delayedMidnightFlush();
   await changedOwnerDuringFlush();
   await writeAcknowledgementLost();

@@ -33,7 +33,10 @@
     if (panelRoot) document.removeEventListener("keydown", handlePanelKeydown);
     if (panelRoot && panelRoot.parentNode) panelRoot.parentNode.removeChild(panelRoot);
     panelRoot = null;
+    panelCache = null;
+    if (relationshipSync) relationshipSync.navigation = null;
     toolkitHomePanelRoot = null;
+    relationshipPanel = null;
     friendNoteDetailView = null;
     panelSizeFixed = false;
     panelHeaderButtons = [];
@@ -58,6 +61,12 @@
   function setPanelExitLocked(locked) {
     panelExitLocked = locked;
     for (const button of panelHeaderButtons) button.disabled = locked;
+    const view = relationshipPanel;
+    if (!locked && view?.pendingNotice) {
+      const { changed, source } = view.pendingNotice;
+      view.pendingNotice = null;
+      if (isCurrentOwner(view.ownerUid)) announceRelationshipChange(view.ownerUid, changed, source);
+    }
   }
 
   function isCurrentOwner(ownerUid) {
@@ -86,11 +95,14 @@
     input.addEventListener("compositionend", () => {
       composing = false;
       committed = input.value;
+      // Some browsers omit the trailing input. A later edit after a reset
+      // must not be mistaken for that notification, even with the same text.
+      setTimeout(() => { committed = null; }, 0);
       if (committed !== original) update();
     });
     input.addEventListener("input", (event) => {
       if (composing || event.isComposing) return;
-      const duplicate = committed === input.value;
+      const duplicate = committed === input.value && event.inputType !== "insertFromPaste";
       committed = null;
       if (!duplicate) update();
     });
@@ -175,6 +187,7 @@
     // Focus goes back to whatever opened the first panel of this visit, not to
     // a node of a panel that this one replaces.
     const replacing = panelRoot !== null;
+    const cache = panelCache;
     const opener = replacing ? panelReturnFocus : document.activeElement;
     panelReturnFocus = null;
     closePanel();
@@ -232,6 +245,7 @@
     root.append(panel);
     document.body.append(root);
     panelRoot = root;
+    panelCache = cache || {};
     // Removing or disabling the focused control can move focus to body.
     document.addEventListener("keydown", handlePanelKeydown);
     panelSizeFixed = keepSize;
@@ -277,7 +291,7 @@
   function usageCornerText(state) {
     return `今日 ${formatUsageMinutes(
       state.currentDay.activeSeconds
-    )} 分钟 · ${state.currentDay.uniquePostIds.length} 条`;
+    )} 分钟 · ${usageTodayPostCount(state)} 条`;
   }
 
   function removeUsageCorner() {
@@ -299,7 +313,11 @@
       removeUsageCorner();
       return;
     }
-    const display = usageStateForDisplay(usageRuntimeOwnerUid, usageGeneration);
+    // Updating a visible counter on every qualified post must not parse the
+    // entire store. Re-read when first shown or when the local date changes.
+    const display = usageCornerButton && usageState.currentDay.date === usageLocalDateKey()
+      ? { ok: true, state: usageState }
+      : usageStateForDisplay(usageRuntimeOwnerUid, readUsageGeneration(usageRuntimeOwnerUid));
     if (!display.ok) return removeUsageCorner();
     if (!usageCornerButton) {
       usageCornerButton = createElement(
@@ -319,17 +337,17 @@
 
   function usageStateForDisplay(ownerUid, generation) {
     if (usageRuntimeOwnerUid === ownerUid && usageState !== null) {
+      if (generation === null) return { ok: false, failureKind: "STORAGE_ERROR" };
       if (generation !== usageGeneration && !reloadUsageStateAfterRestore(ownerUid)) {
         return { ok: false, failureKind: "STORAGE_ERROR" };
       }
-      const now = Date.now();
-      const today = usageLocalDateKey(now);
-      if (usageState.currentDay.date === today) return { ok: true, state: usageState };
-      // A panel can open before the first heartbeat, or with tracking off.
-      // Rolling the live state here would move pending activity to the wrong day.
-      if (usagePending.activeSeconds > 0 || usagePending.postIds.size) {
-        return { ok: true, state: rollUsageStateToDate(usageState, today, now) };
+      // Normal writes from another tab leave the generation unchanged. Overlay
+      // this tab's deltas without moving them to a new day or forcing a write.
+      const display = loadUsageState(ownerUid, Date.now(), usageState.currentDay);
+      if (display.ok && display.state.currentDay.date === usageState.currentDay.date && !usageFlushInFlight) {
+        usageState = display.state;
       }
+      return display;
     }
     return loadUsageState(ownerUid);
   }
@@ -438,6 +456,7 @@
       return;
     }
     const body = showPanel("微博计步器", onBack);
+    if (usageCornerButton) syncUsageCorner();
     if (statusText) body.append(createElement("p", statusText, "wfr-success"));
     body.append(createElement("h3", "今日"));
     addLine(
@@ -448,7 +467,7 @@
     addLine(
       body,
       "浏览微博",
-      `${loaded.state.currentDay.uniquePostIds.length} 条不同微博`
+      `${usageTodayPostCount(loaded.state)} 条不同微博`
     );
     body.append(createElement("h3", "本标签页"));
     addLine(
@@ -593,6 +612,9 @@
   }
 
   function failureText(result) {
+    if (result.failureKind === "CONCURRENT_MODIFICATION" && result.previewDomain) {
+      return `${result.previewDomain}在预览后已变化，本次恢复没有写入任何数据。请重新选择备份并核对。`;
+    }
     if (result.usageOperation === "flush") {
       return "未能确认最新使用统计已保存，备份操作未继续。请检查本地存储后重试。";
     }
@@ -715,7 +737,7 @@
     let stateMessageClass = "wfr-muted";
     if (result.failureKind === "UNKNOWN_FAILURE") {
       stateMessage =
-        "更新结果无法完全确认。重试前请先查看“关系雷达状态”。";
+        "更新结果无法完全确认。重试前请先在首页核对“关系雷达”的上次成功更新时间。";
       stateMessageClass = "wfr-error";
     } else if (result.failureKind === "PERSISTENCE_ERROR") {
       if (result.unchanged) {
@@ -876,63 +898,368 @@
     appendRadarSuccessDetails(body, result, () => showUpdateSuccess(result));
   }
 
-  function appendUpdateChangesButton(container, radar, followers, returnToResult) {
-    const groups = [];
-    if (radar?.ok && radar.newEvents.length) {
-      groups.push({ title: "关系雷达", ownerUid: radar.ownerUid, events: radar.newEvents });
-    }
-    if (followers?.ok && followers.newEvents.length) {
-      groups.push({ title: "粉丝变化", ownerUid: followers.ownerUid, events: followers.newEvents });
-    }
-    if (!groups.length) return;
-    const count = groups.reduce((total, group) => total + group.events.length, 0);
-    const button = createElement("button", `查看本次变化（${count} 条）`, "wfr-button");
-    button.type = "button";
-    container.append(button);
+  // Only committed changes from this run belong in the replay. Current local
+  // data can explain a search hit or supply a note, never add a row to it.
+  function updateChanges(radar, followers) {
+    const radarEvents = radar?.ok ? radar.newEvents : [];
+    const followerEvents = followers?.ok ? followers.newEvents : [];
+    const count = radarEvents.length + followerEvents.length;
+    if (!count) return null;
+    const uids = new Set(radarEvents.map((event) => event.subjectUid));
+    for (const event of followerEvents) uids.add(event.uid);
+    return {
+      ownerUid: radar?.ok && followers?.ok && radar.ownerUid !== followers.ownerUid
+        ? null : radar?.ok ? radar.ownerUid : followers.ownerUid,
+      radarEvents, followerEvents, count, people: uids.size,
+    };
+  }
 
-    function stillCurrentOwner() {
-      const current = determineCurrentUid();
-      if (current.ok && groups.every((group) => group.ownerUid === current.uid)) return true;
+  function appendUpdateChangesButton(container, radar, followers, returnToResult) {
+    const changes = updateChanges(radar, followers);
+    if (changes) {
+      container.append(
+        createChangesButton(changes, returnToResult),
+        createElement("span", `涉及 ${changes.people} 人`, "wfr-change-count")
+      );
+    }
+  }
+
+  function createChangesButton(changes, onBack) {
+    const button = createFriendNoteButton(`查看本次变化（${changes.count} 条）`, "wfr-button wfr-primary");
+    button.addEventListener("click", () => showUpdateChanges(changes, onBack));
+    return button;
+  }
+
+  function showUpdateChanges(changes, onBack) {
+    showPeopleDirectory(changes.ownerUid, onBack, {}, changes);
+  }
+
+  // A batch is a frozen set of observations. The global directory also
+  // includes people who only occur in a snapshot or a hand-written note.
+  function peopleByUid(rows, collectNames = true) {
+    const people = new Map();
+    for (const row of rows) {
+      let person = people.get(row.uid);
+      if (!person) {
+        person = { uid: row.uid, name: "", rows: [] };
+        if (collectNames) person.aliases = new Set();
+        people.set(row.uid, person);
+      }
+      person.rows.push(row);
+      if (!collectNames) continue;
+      const event = row.event;
+      // A disappearance carries the previous name, possibly older than
+      // a rename just seen on the other list.
+      const name = event.type === EVENT.SCREEN_NAME_CHANGED
+        ? event.current.screenName.trim() || event.displayName.trim() : event.displayName?.trim();
+      if (name) {
+        person.aliases.add(name);
+        if (!person.name && !isDisappearance(event)) person.name = name;
+      }
+      if (event.type === EVENT.SCREEN_NAME_CHANGED) {
+        person.aliases.add(event.previous.screenName);
+        person.aliases.add(event.current.screenName);
+      }
+    }
+    if (!collectNames) return people;
+    for (const person of people.values()) {
+      if (!person.name) person.name = person.aliases.values().next().value || "";
+    }
+    return people;
+  }
+
+  function showPeopleDirectory(ownerUid, onBack, view = {}, changes = null) {
+    if (!isCurrentOwner(ownerUid)) {
+      if (!changes) return showToolkitHome();
       const body = showPanel("本次更新变化", true);
       body.append(createElement("p", "请在执行这次更新的微博账号中查看明细。", "wfr-muted"));
-      return false;
+      return;
     }
-    button.addEventListener("click", () => {
-      if (!stillCurrentOwner()) return;
-      const body = showPanel("本次更新变化", () => {
-        if (stillCurrentOwner()) returnToResult();
-      });
-      for (const group of groups) {
-        const list = createElement("ul", null, "wfr-update-changes");
-        const more = createElement("button", null, "wfr-button");
-        more.type = "button";
-        let shown = 0;
-        function appendMore() {
-          const batch = group.events.slice(shown, shown + FRIEND_NOTES_PAGE_SIZE);
-          for (const event of batch) {
-            const uid = event.subjectUid || event.uid;
-            const name = event.displayName?.trim();
-            const link = createFriendNoteProfileLink(uid);
-            link.className = "wfr-change-account";
-            link.textContent = name || `UID ${uid}`;
-            const item = createElement("li");
-            const change = event.type === EVENT.SCREEN_NAME_CHANGED
-              ? `${EVENT_LABELS[event.type]} · ${describeEvent(event)}`
-              : EVENT_LABELS[event.type] || FOLLOWER_EVENT_LABELS[event.type];
-            item.append(link);
-            if (name) item.append(createElement("small", `UID ${uid}`, "wfr-muted"));
-            item.append(createElement("span", change));
-            list.append(item);
-          }
-          shown += batch.length;
-          more.hidden = shown === group.events.length;
-          more.textContent = `加载更多（还有 ${group.events.length - shown} 条）`;
-        }
-        bindLoadMore(more, list, () => { if (stillCurrentOwner()) appendMore(); }, "a");
-        body.append(createElement("h3", `${group.title}（${group.events.length} 条）`), list, more);
-        appendMore();
+    if (deferRelationshipView(ownerUid, () => showPeopleDirectory(ownerUid, onBack, view, changes))) return;
+    const body = showPanel(changes ? "本次更新变化" : "全局搜索", ownerBackAction(ownerUid, onBack));
+    body.classList.add("wfr-batch-view");
+    const radar = loadState(ownerUid);
+    const followers = loadFollowerState(ownerUid);
+    const notes = loadFriendNotesState(ownerUid);
+    const notesByUid = notes.ok ? notes.state.notes : null;
+    const facts = buildProfileLocalFactsIndex(radar.ok ? radar.state : null, followers.ok ? followers.state : null);
+    const radarEvents = changes ? changes.radarEvents : radar.ok ? radar.state.events : [];
+    const followerEvents = changes ? changes.followerEvents : followers.ok ? followers.state.events : [];
+    const people = peopleByUid(relationshipRows(radarEvents, followerEvents), Boolean(changes));
+    const following = radar.ok && radar.state.latestSnapshot;
+    const fans = followers.ok && followers.state.latestSnapshot;
+    if (!changes) {
+      const include = (uid) => {
+        if (!people.has(uid)) people.set(uid, { uid, rows: [] });
+        return people.get(uid);
+      };
+      for (const uid of Object.keys(notesByUid || {})) include(uid);
+      for (const record of following?.records || []) include(record.uid).following = record;
+      for (const record of fans?.records || []) include(record.uid).fan = true;
+      for (const person of people.values()) {
+        person.name = facts.currentName(person.uid) || "";
+        const sources = [];
+        if (person.following) sources.push(person.following.followsMe ? "互关" : "关注");
+        if (person.fan) sources.push("粉丝");
+        if (notesByUid?.[person.uid]) sources.push("有档案");
+        person.sources = sources.join(" · ") || "历史事件";
       }
+    }
+    const nameCounts = new Map();
+    if (changes) {
+      for (const record of following?.records || []) {
+        const member = people.get(record.uid);
+        if (member) member.following = record;
+      }
+      for (const person of people.values()) nameCounts.set(person.name, (nameCounts.get(person.name) || 0) + 1);
+    }
+    const search = createElement("input", null, "wfr-search");
+    search.type = "search";
+    search.placeholder = "搜索昵称、旧昵称、UID、备注或标签";
+    search.setAttribute("aria-label", changes ? "搜索本次变化" : "搜索全部本地账号");
+    search.value = view.query || "";
+    const tools = createElement("div", null, "wfr-search-row");
+    const label = createElement("label", null, "wfr-hygiene-check");
+    const onlyNotes = createElement("input");
+    onlyNotes.type = "checkbox";
+    onlyNotes.checked = notes.ok && Boolean(view.onlyNotes);
+    onlyNotes.disabled = !notes.ok;
+    label.append(onlyNotes, createElement("span", "只看有档案"));
+    tools.append(search, label);
+    const scope = createElement("select", null, "wfr-select");
+    if (!changes) {
+      scope.setAttribute("aria-label", "按记录来源筛选");
+      for (const [key, text] of [["all", "全部来源"], ["following", "关注快照"], ["fan", "粉丝快照"], ["events", "历史事件"]]) {
+        const option = createElement("option", text);
+        option.value = key;
+        scope.append(option);
+      }
+      scope.value = view.scope || "all";
+      scope.addEventListener("change", changeFilter);
+      tools.insertBefore(scope, label);
+    }
+    const summary = createElement("p", null, "wfr-list-summary");
+    summary.setAttribute("role", "status");
+    const split = createElement("div", null, "wfr-change-split");
+    const roster = createElement("div", null, "wfr-change-roster");
+    const list = createElement("ul", null, "wfr-update-changes");
+    const more = createFriendNoteButton("");
+    const detail = createElement("section", null, "wfr-change-detail");
+    detail.setAttribute("aria-label", "账号详情");
+    detail.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" || event.isComposing || event.defaultPrevented ||
+          event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      activeButton?.focus();
     });
+    roster.append(list, more);
+    split.append(roster, detail);
+    const summaryRow = createElement("div", null, "wfr-directory-summary");
+    const keyHint = createElement("span", null, "wfr-key-hint");
+    summaryRow.append(summary, keyHint);
+    body.append(tools, summaryRow);
+    if (!notes.ok) body.append(createElement("p", "友人档案无法读取，暂不能按备注或标签筛选。", "wfr-muted"));
+    if (!radar.ok || !followers.ok) appendHistoryWarning(body);
+    const empty = createElement("div", people.size ? "没有匹配的账号。" :
+      "还没有可显示的本地账号。可返回首页更新快照或添加友人档案。", "wfr-empty wfr-muted");
+    if (people.size) {
+      const reset = createFriendNoteButton("重置筛选");
+      reset.addEventListener("click", ownerBackAction(ownerUid, () => {
+        search.value = "";
+        onlyNotes.checked = false;
+        scope.value = "all";
+        changeFilter();
+        search.focus();
+      }));
+      empty.append(reset);
+    }
+    body.append(split, empty);
+
+    let matches = [];
+    let selected = view.uid;
+    let activeButton = null;
+    let shown = 0;
+    let historyShown;
+    function directoryView(focus) {
+      return { query: search.value, scope: scope.value, onlyNotes: onlyNotes.checked, uid: selected, shown,
+        index: matches.findIndex(({ person }) => person.uid === selected),
+        scroll: roster.scrollTop, detailScroll: detail.scrollTop, focus, historyLimit: historyShown?.() };
+    }
+    watchRelationshipPanel(body, ownerUid, () =>
+      showPeopleDirectory(ownerUid, onBack, directoryView(".wfr-person-pick"), changes));
+
+    function showPerson(person, button) {
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
+      activeButton?.setAttribute("aria-pressed", "false");
+      activeButton = button;
+      activeButton.setAttribute("aria-pressed", "true");
+      selected = person.uid;
+      clearNode(detail);
+      detail.scrollTop = 0;
+      const head = createElement("div", null, "wfr-person-head");
+      head.append(createElement("h3", person.name || "未记录昵称"), createElement("small", `UID ${selected}`, "wfr-uid"));
+      const actions = createElement("div", null, "wfr-actions");
+      detail.append(head, actions);
+      if (!changes) {
+        const about = createElement("div", null, "wfr-person-sources");
+        if (person.following) {
+          const relation = person.following.followsMe ? "互相关注" : "单向关注";
+          about.append(createElement("p", `关注快照 · ${relation} · ${formatMinute(following.capturedAt)}`));
+          if (person.following.remark) about.append(createElement("p", `微博备注 · ${person.following.remark}`));
+        }
+        if (person.fan) about.append(createElement("p", `粉丝快照 · 可见粉丝 · ${formatMinute(fans.capturedAt)}`));
+        const aliases = facts.get(person.uid).historicalNames;
+        if (aliases.length) about.append(longNicknameList(aliases) ? nicknameDisclosure("其他记录昵称", aliases)
+          : createElement("p", `其他记录昵称 · ${aliases.join("、")}`));
+        if (about.children.length) detail.append(about);
+      }
+      const note = notesByUid?.[selected];
+      if (note) appendFriendNoteInlineSummary(detail, note);
+      const returnHere = (focus) => {
+        const saved = directoryView(focus);
+        return ownerBackAction(ownerUid, () => showPeopleDirectory(ownerUid, onBack, saved, changes));
+      };
+      if (notes.ok) {
+        const edit = createFriendNoteButton(note ? "友人档案" : "写档案", "wfr-button wfr-note-action");
+        edit.addEventListener("click", () =>
+          showFriendNoteDetail(ownerUid, person.uid, null, returnHere(".wfr-note-action"))
+        );
+        actions.append(edit);
+      }
+      const timeline = createFriendNoteButton("完整时间线", "wfr-button wfr-timeline-action");
+      timeline.addEventListener("click", () =>
+        showTimeline(ownerUid, person.uid, returnHere(".wfr-timeline-action"))
+      );
+      actions.append(timeline);
+      historyShown = null;
+      if (person.rows.length) {
+        detail.append(createElement("h4", `${changes ? "本次变化" : "关系记录"} · ${person.rows.length} 条`));
+        historyShown = appendHistoryRows(detail, person.rows, ownerUid, person.name,
+          person.uid === view.uid ? view.historyLimit : undefined);
+      } else {
+        detail.append(createElement("p", "暂无可显示的关系事件。", "wfr-muted"));
+      }
+    }
+
+    function appendMore(limit = FRIEND_NOTES_PAGE_SIZE) {
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
+      for (const { person, hint } of matches.slice(shown, shown + limit)) {
+        const item = createElement("li", null, "wfr-change-person");
+        const button = createFriendNoteButton("", "wfr-person-pick");
+        button.setAttribute("aria-pressed", "false");
+        button.setAttribute("aria-keyshortcuts", "ArrowDown ArrowUp ArrowRight");
+        const latest = person.rows[0]?.event;
+        const description = hint || person.sources || (latest.type === EVENT.SCREEN_NAME_CHANGED
+          ? describeEvent(latest) : EVENT_LABELS[latest.type] || FOLLOWER_EVENT_LABELS[latest.type]);
+        const showUid = person.name && (!changes || nameCounts.get(person.name) > 1);
+        button.append(createElement("strong", person.name || `UID ${person.uid}`),
+          createElement("span", showUid ? `UID ${person.uid}` : changes ? `${person.rows.length} 条` : ""),
+          createElement("small", changes && showUid ? `${person.rows.length} 条 · ${description}` : description));
+        button.title = person.name || `UID ${person.uid}`;
+        button.setAttribute("aria-label",
+          `${person.name} UID ${person.uid}，${person.rows.length} 条，${description}`);
+        const link = createFriendNoteProfileLink(person.uid);
+        link.className = "wfr-change-account";
+        link.textContent = "↗";
+        link.title = `打开 ${person.name || ""} UID ${person.uid} 的主页（新标签页）`;
+        link.setAttribute("aria-label", link.title);
+        button.addEventListener("click", () => showPerson(person, button));
+        const index = shown;
+        button.addEventListener("keydown", (event) => {
+          if (event.isComposing || event.defaultPrevented || event.altKey ||
+              event.ctrlKey || event.metaKey || event.shiftKey) return;
+          if (!["ArrowUp", "ArrowDown", "ArrowRight"].includes(event.key)) return;
+          event.preventDefault();
+          if (!isCurrentOwner(ownerUid)) return showToolkitHome();
+          if (event.key === "ArrowRight") {
+            if (activeButton !== button) showPerson(person, button);
+            detail.querySelector("button").focus();
+            return;
+          }
+          const next = index + (event.key === "ArrowDown" ? 1 : -1);
+          if (next === shown && shown < matches.length) appendMore();
+          const target = list.children[next]?.querySelector("button");
+          if (target) {
+            target.focus();
+            showPerson(matches[next].person, target);
+          }
+        });
+        item.append(button, link);
+        list.append(item);
+        if (person.uid === selected) showPerson(person, button);
+        shown += 1;
+      }
+      more.hidden = shown >= matches.length;
+      more.textContent = `加载更多（还有 ${matches.length - shown} 个账号）`;
+    }
+
+    function filter(limit = FRIEND_NOTES_PAGE_SIZE) {
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
+      const needle = search.value.trim().toLowerCase();
+      matches = [];
+      let total = 0;
+      for (const person of people.values()) {
+        const note = notesByUid?.[person.uid];
+        if (onlyNotes.checked && !note) continue;
+        if (!changes && ((scope.value === "following" && !person.following) || (scope.value === "fan" && !person.fan) ||
+            (scope.value === "events" && !person.rows.length))) continue;
+        let hint = "";
+        if (needle && !person.name.toLowerCase().includes(needle) && !person.uid.includes(needle)) {
+          const alias = (changes && [...person.aliases].find((name) => name.toLowerCase().includes(needle))) ||
+            facts.matchingName(person.uid, needle);
+          if (alias) hint = `本地昵称匹配 · ${alias}`;
+          else if (person.following?.remark?.toLowerCase().includes(needle)) hint = `微博备注 · ${person.following.remark}`;
+          else if (friendNoteMatchesSearchText(note, needle)) hint = "备注或标签匹配";
+          else continue;
+        }
+        if (needle === person.uid) matches.unshift({ person, hint });
+        else matches.push({ person, hint });
+        total += person.rows.length;
+      }
+      const sources = [];
+      if (radarEvents.length) sources.push(`关系雷达（${radarEvents.length} 条）`);
+      if (followerEvents.length) sources.push(`粉丝变化（${followerEvents.length} 条）`);
+      summary.textContent = changes ? `${matches.length} 人 · ${total} 条记录` +
+        (matches.length !== changes.people ? `　共 ${changes.people} 人 · ${changes.count} 条记录` : `　${sources.join(" · ")}`)
+        : `本地共 ${people.size} 人 · 匹配 ${matches.length} 人`;
+      clearNode(list);
+      clearNode(detail);
+      roster.scrollTop = 0;
+      empty.hidden = matches.length !== 0;
+      split.hidden = !empty.hidden;
+      keyHint.hidden = split.hidden;
+      keyHint.textContent = matches.length > 1 ? "↑ ↓ 切换账号　→ 进入详情" : "→ 进入详情";
+      shown = 0;
+      activeButton = null;
+      const index = selected ? matches.findIndex(({ person }) => person.uid === selected) : -1;
+      if (index < 0) selected = matches[0]?.person.uid;
+      else if (index >= limit) {
+        // A large refresh can move the selected account thousands of rows
+        // down. Keep it in the restored viewport, without duplicates.
+        const slot = Math.max(needle === matches[0].person.uid ? 1 : 0, view.index || 0);
+        const [displaced] = matches.splice(index, 1);
+        matches.splice(Math.min(slot, limit - 1), 0, displaced);
+      }
+      appendMore(limit);
+    }
+    function changeFilter() {
+      selected = null;
+      filter();
+    }
+    onCommittedInput(search, changeFilter);
+    onlyNotes.addEventListener("change", changeFilter);
+    bindLoadMore(more, list, () => appendMore(), "button");
+    filter(Math.max(FRIEND_NOTES_PAGE_SIZE, view.shown || 0));
+    if (!changes && !view.focus) search.focus();
+    if (view.focus) {
+      if (selected === view.uid) {
+        roster.scrollTop = view.scroll;
+        detail.scrollTop = view.detailScroll;
+      }
+      const action = selected !== view.uid ? null :
+        view.focus === ".wfr-person-pick" ? activeButton : detail.querySelector(view.focus);
+      (action || search).focus();
+    }
   }
 
   const PROGRESS_FIELDS = Object.freeze([
@@ -975,30 +1302,128 @@
     };
   }
 
-  function showScanProgress(onCancel) {
-    const body = showPanel("关系雷达更新");
-    const status = createElement("p", "正在读取可见关注，请保持页面打开。");
+  function createManualScan(startOwner, scope) {
+    const controller = new AbortController();
+    const started = usageMonotonicNow();
+    return {
+      ownerUid: startOwner.ok ? startOwner.uid : null,
+      scope, stage: scope === "all" ? 1 : null,
+      started, lastProgress: started, latest: null,
+      root: null, render: null,
+      signal: controller.signal,
+      isCancelled: () => controller.signal.aborted,
+      cancel: () => controller.abort(),
+    };
+  }
+
+  function isFollowerStage(run) {
+    return run.scope === "followers" || run.stage === 2;
+  }
+
+  // Back takes effect when requested, even if opening Home is still waiting
+  // for a restore in another tab and the progress panel is still mounted.
+  function manualProgressIsCurrent(run) {
+    return panelRoot === run.root && !relationshipSync?.navigation;
+  }
+
+  function updateManualLauncher(run) {
+    if (!run.ownerUid) return;
+    const scope = isFollowerStage(run) ? "粉丝" : "关注";
+    const step = run.stage ? `${run.stage}/2 ` : "";
+    const page = run.latest ? ` · 第 ${run.latest.page} 页` : "";
+    const state = run.isCancelled() ? "正在取消" : "查看进度";
+    setLauncherStatus(`${step}${scope}${page} · ${state}`, null, run.ownerUid);
+  }
+
+  function reportManualProgress(run, progress) {
+    run.latest = progress;
+    run.lastProgress = usageMonotonicNow();
+    if (isCurrentOwner(run.ownerUid)) run.render?.(progress);
+    updateManualLauncher(run);
+    reportHomeProgress(run.ownerUid, progress);
+  }
+
+  // The clock belongs to the visible panel. Reopening it reuses the same
+  // controller and start time, without issuing a new scan request.
+  function attachManualProgress(run) {
+    const title = run.stage ? "一键全部更新" : isFollowerStage(run) ? "粉丝快照更新" : "关系雷达更新";
+    const body = showPanel(title, true);
+    if (!panelRoot?.contains(body)) return;
+    run.root = panelRoot;
+    body.classList.add("wfr-scan");
+    const header = createElement("div", null, "wfr-scan-head");
+    const status = createElement("h3");
     status.setAttribute("role", "status");
-    body.append(status, createElement("div", null, "wfr-progress"));
-    const tracker = appendProgressRows(body, PROGRESS_FIELDS);
-    if (typeof onCancel === "function") {
-      const cancelButton = createElement("button", "取消", "wfr-button");
-      cancelButton.type = "button";
-      if (radarCancelRequested) {
-        cancelButton.disabled = true;
-        cancelButton.textContent = "正在取消…";
+    const clock = createElement("span", null, "wfr-scan-clock");
+    header.append(status, clock);
+    const first = createElement("p", "", "wfr-success");
+    const activity = createElement("p", "", "wfr-muted wfr-scan-activity");
+    const motion = createElement("div", null, "wfr-progress");
+    motion.setAttribute("aria-hidden", "true");
+    body.append(header, motion, first);
+    const tracker = appendProgressRows(body, isFollowerStage(run) ? FOLLOWER_PROGRESS_FIELDS : PROGRESS_FIELDS);
+    const actions = createElement("div", null, "wfr-actions");
+    const background = createFriendNoteButton("后台运行", "wfr-button wfr-primary");
+    const cancel = createFriendNoteButton("取消");
+    actions.append(background, cancel);
+    body.append(activity, actions, createElement("p",
+      "请保留这个微博标签页。收起后，可从右下角查看进度或取消更新。", "wfr-list-summary"));
+    let currentStage;
+    let timer;
+    const refreshTime = () => {
+      const now = usageMonotonicNow();
+      const seconds = Math.floor((now - run.started) / 1000);
+      const pad = (part) => String(part).padStart(2, "0");
+      clock.textContent = `已用 ${pad(Math.floor(seconds / 60))}:${pad(seconds % 60)}`;
+      const waiting = Math.floor((now - run.lastProgress) / 1000);
+      activity.textContent = run.isCancelled() ? "正在停止读取，已保存的快照不受影响。" :
+        waiting >= 5 ? `距上次进度更新已过 ${waiting} 秒，任务仍在进行。` : homeProgressText(run.latest);
+    };
+    const tick = () => {
+      if (panelRoot !== run.root || !run.render) return;
+      if (!isCurrentOwner(run.ownerUid)) return closePanel();
+      refreshTime();
+      timer = setTimeout(tick, 1000);
+    };
+    run.render = (progress) => {
+      const fans = isFollowerStage(run);
+      if (currentStage !== run.stage) {
+        if (currentStage !== undefined) tracker.setFields(fans ? FOLLOWER_PROGRESS_FIELDS : PROGRESS_FIELDS);
+        currentStage = run.stage;
+        const step = run.stage ? `第 ${run.stage} / 2 步 · ` : "";
+        status.textContent = step + (fans ? "正在读取可见粉丝" : "正在读取可见关注");
+        first.hidden = run.stage !== 2;
+        if (!first.hidden) {
+          first.textContent = run.radarResult.baselineCreated ? "第 1 步已完成，首次关注快照已保存。" :
+            `第 1 步已完成，关注快照已保存，发现 ${run.radarResult.newEvents.length} 条变化。`;
+        }
       }
-      cancelButton.addEventListener("click", () => {
-        radarCancelRequested = true;
-        cancelButton.disabled = true;
-        cancelButton.textContent = "正在取消…";
-        onCancel();
-      });
-      const actions = createElement("div", null, "wfr-actions");
-      actions.append(cancelButton);
-      body.append(actions);
-    }
-    return tracker.report;
+      if (progress) tracker.report(progress);
+      cancel.disabled = run.isCancelled();
+      cancel.textContent = cancel.disabled ? "正在取消…" : "取消";
+      refreshTime();
+    };
+    background.addEventListener("click", () => {
+      if (panelRoot?.contains(body)) closePanel();
+    });
+    cancel.addEventListener("click", () => {
+      if (!panelRoot?.contains(body)) return;
+      if (!isCurrentOwner(run.ownerUid)) return closePanel();
+      run.cancel();
+      run.render(run.latest);
+      updateManualLauncher(run);
+    });
+    panelDismissHandler = () => {
+      clearTimeout(timer);
+      run.render = null;
+      if (launcherStatusOwnerUid === run.ownerUid && !isCurrentOwner(run.ownerUid)) {
+        setLauncherStatus(LAUNCHER_LABEL);
+        refreshUnreadBadge();
+      }
+    };
+    run.render(run.latest);
+    timer = setTimeout(tick, 1000);
+    updateManualLauncher(run);
   }
 
   function showRadarUpdateResult(result) {
@@ -1013,14 +1438,6 @@
     }
     const body = showPanel("关系雷达更新失败", true);
     appendRadarScanFailureDetails(body, result, createScanDetails("关系雷达"));
-  }
-
-  // Opens (or reopens) the progress panel of the manual scan that is running
-  // and replays the latest numbers into it.
-  function attachRadarProgress(run) {
-    run.render = showScanProgress(run.cancel);
-    run.root = panelRoot;
-    if (run.latest !== null) run.render(run.latest);
   }
 
   // The stored outcome of a manual scan belongs to the account it ran for. It
@@ -1061,9 +1478,47 @@
     return { ...result, snapshot };
   }
 
-  function rememberManualUpdate(ownerUid, result, render) {
+  function manualUpdateHeadline(scope, result) {
+    const radar = scope === "all" ? result.radarResult : scope === "radar" ? result : null;
+    const fans = scope === "all" ? result.followerResult : scope === "followers" ? result : null;
+    const changes = updateChanges(radar, fans);
+    const label = scope === "all" ? "全部更新" : scope === "radar" ? "关系雷达" : "粉丝快照";
+    const cancelled = radar?.failureKind === "RADAR_SCAN_CANCELLED" ||
+      fans?.failureKind === "FOLLOWER_SCAN_CANCELLED" || (radar?.ok && result.followerSkippedReason === "CANCELLED");
+    const partial = radar?.ok && !result.ok;
+    const title = partial ? "关注已保存，粉丝快照" + (cancelled ? "已取消" : "更新失败")
+      : label + (cancelled ? "已取消" : !result.ok ? "失败" : "完成");
+    const details = [];
+    if (changes) {
+      details.push(`${changes.people} 人 · ${changes.count} 条记录`);
+      const counts = countEventTypes(changes.radarEvents);
+      for (const [type, label] of [
+        [EVENT.SCREEN_NAME_CHANGED, "改名"],
+        [EVENT.FOLLOW_ME_GAINED, "开始关注你"],
+        [EVENT.FOLLOW_ME_LOST, "停止关注你"],
+        [EVENT.VISIBLE_FOLLOWING_ADDED, "新增可见关注"],
+        [EVENT.VISIBLE_FOLLOWING_DISAPPEARED, "可见关注消失"],
+      ]) {
+        if (counts[type]) details.push(`${label} ${counts[type]} 人`);
+      }
+      if (changes.followerEvents.length) details.push(`粉丝变化 ${changes.followerEvents.length} 条`);
+    }
+    if (radar?.baselineCreated) details.push("首次关注快照已保存");
+    if (fans?.baselineCreated) details.push("首次粉丝快照已保存");
+    else if (fans?.eventsSuppressed) details.push("粉丝过滤状态变化或未知，未生成粉丝事件");
+    if (!result.ok && !cancelled) {
+      details.push(radar && !radar.ok ? failureText(radar) : followerFailureText(fans));
+    } else if (!details.length) {
+      details.push(cancelled ? "已停止本次读取。" : "本次未发现新的变化。");
+    }
+    return { title, description: details.join(" · "), changes, failed: !result.ok && !cancelled };
+  }
+
+  function rememberManualUpdate(ownerUid, scope, result, render) {
     const entry = {
       result,
+      headline: manualUpdateHeadline(scope, result),
+      completedAt: new Date().toISOString(),
       open() {
         const current = determineCurrentUid();
         if (ownerUid !== null && (!current.ok || current.uid !== ownerUid)) {
@@ -1082,7 +1537,7 @@
     if (manualRadarRun !== null) {
       // Only the account that started the scan may look into it.
       if (startOwner.ok && startOwner.uid === manualRadarRun.ownerUid) {
-        attachRadarProgress(manualRadarRun);
+        attachManualProgress(manualRadarRun);
       } else {
         showFailure("关系雷达更新", { failureKind: "UPDATE_ALREADY_RUNNING" });
       }
@@ -1094,30 +1549,19 @@
       });
       return;
     }
-    radarCancelRequested = false;
-    const cancelController = new AbortController();
-    const run = {
-      ownerUid: startOwner.ok ? startOwner.uid : null,
-      latest: null,
-      render: null,
-      root: null,
-      cancel: () => cancelController.abort(),
-    };
+    const run = createManualScan(startOwner, "radar");
     manualRadarRun = run;
     unseenManualRadarResult = null;
     unseenManualAllResult = null;
-    attachRadarProgress(run);
+    attachManualProgress(run);
     updateRunning = true;
     let result;
     try {
       result = await withRelationshipTaskLock(run.ownerUid, () => performUpdate(
-        (progress) => {
-          run.latest = progress;
-          run.render(progress);
-        },
+        (progress) => reportManualProgress(run, progress),
         null,
-        () => radarCancelRequested,
-        { cancelSignal: cancelController.signal }
+        run.isCancelled,
+        { cancelSignal: run.signal }
       ));
     } catch (error) {
       result = {
@@ -1127,16 +1571,16 @@
       };
     } finally {
       updateRunning = false;
-      radarCancelRequested = false;
       manualRadarRun = null;
+      if (launcherStatusOwnerUid === run.ownerUid) setLauncherStatus(LAUNCHER_LABEL);
     }
     result = manualScanSummary(result);
-    const completed = rememberManualUpdate(run.ownerUid, result, showRadarUpdateResult);
+    const completed = rememberManualUpdate(run.ownerUid, "radar", result, showRadarUpdateResult);
     refreshUnreadBadge();
     // The user may have closed the progress panel and opened something else,
     // possibly with typed input in it. That panel is theirs: the outcome is
     // announced on the launcher and kept for Home to show.
-    if (panelRoot !== run.root) {
+    if (!manualProgressIsCurrent(run)) {
       if (result.failureKind !== "RADAR_SCAN_CANCELLED") {
         unseenManualRadarResult = { ownerUid: run.ownerUid, result };
       }
@@ -1156,6 +1600,9 @@
   }
 
   function followerFailureText(result) {
+    if (result.reason === "REMOVAL_PENDING_UNREADABLE") {
+      return "暂时无法读取已确认的移除记录，请稍后重新更新粉丝快照。";
+    }
     if (result.failureKind === "FOLLOWER_SCAN_CANCELLED") {
       return "读取已取消。";
     }
@@ -1331,52 +1778,21 @@
   const FOLLOWER_PROGRESS_FIELDS = Object.freeze([
     ["page", "当前页"],
     ["requestsMade", "列表请求数"],
-    ["rawRecordCount", "已读取"],
+    ["rawRecordCount", "原始记录"],
     ["uniqueRecordCount", "去重后"],
     ["crossPageDuplicateCount", "跨页重复"],
   ]);
-
-  function showFollowerScanProgress(onCancel) {
-    const body = showPanel("粉丝快照更新");
-    const status = createElement("p", "正在读取 API 可见粉丝，请保持页面打开。");
-    status.setAttribute("role", "status");
-    body.append(status, createElement("div", null, "wfr-progress"));
-    const tracker = appendProgressRows(body, FOLLOWER_PROGRESS_FIELDS);
-    const cancelButton = createElement("button", "取消", "wfr-button");
-    cancelButton.type = "button";
-    // A reopened panel shows a cancellation that was already requested.
-    if (followerCancelRequested) {
-      cancelButton.disabled = true;
-      cancelButton.textContent = "正在取消…";
-    }
-    cancelButton.addEventListener("click", () => {
-      followerCancelRequested = true;
-      cancelButton.disabled = true;
-      cancelButton.textContent = "正在取消…";
-      onCancel();
-    });
-    const actions = createElement("div", null, "wfr-actions");
-    actions.append(cancelButton);
-    body.append(actions);
-    return tracker.report;
-  }
 
   function showFollowerUpdateResult(result) {
     if (result.ok) showFollowerUpdateSuccess(result);
     else showFollowerFailure(result, createScanDetails("粉丝快照"));
   }
 
-  function attachFollowerProgress(run) {
-    run.render = showFollowerScanProgress(run.cancel);
-    run.root = panelRoot;
-    if (run.latest !== null) run.render(run.latest);
-  }
-
   async function updateFollowersNow() {
     const startOwner = determineCurrentUid();
     if (manualFollowerRun !== null) {
       if (startOwner.ok && startOwner.uid === manualFollowerRun.ownerUid) {
-        attachFollowerProgress(manualFollowerRun);
+        attachManualProgress(manualFollowerRun);
       } else {
         showFollowerFailure({ failureKind: "UPDATE_ALREADY_RUNNING" });
       }
@@ -1386,30 +1802,18 @@
       showFollowerFailure({ failureKind: "UPDATE_ALREADY_RUNNING" });
       return;
     }
-    followerCancelRequested = false;
-    // Cancelling also ends the request in flight instead of waiting for it.
-    const cancelController = new AbortController();
-    const run = {
-      ownerUid: startOwner.ok ? startOwner.uid : null,
-      latest: null,
-      render: null,
-      root: null,
-      cancel: () => cancelController.abort(),
-    };
+    const run = createManualScan(startOwner, "followers");
     manualFollowerRun = run;
     unseenManualFollowerResult = null;
     unseenManualAllResult = null;
-    attachFollowerProgress(run);
+    attachManualProgress(run);
     followerUpdateRunning = true;
     let result;
     try {
       result = await withRelationshipTaskLock(run.ownerUid, () => performFollowerUpdate(
-        (progress) => {
-          run.latest = progress;
-          run.render(progress);
-        },
-        () => followerCancelRequested,
-        { cancelSignal: cancelController.signal }
+        (progress) => reportManualProgress(run, progress),
+        run.isCancelled,
+        { cancelSignal: run.signal }
       ));
     } catch (error) {
       result = {
@@ -1419,12 +1823,12 @@
       };
     } finally {
       followerUpdateRunning = false;
-      followerCancelRequested = false;
       manualFollowerRun = null;
+      if (launcherStatusOwnerUid === run.ownerUid) setLauncherStatus(LAUNCHER_LABEL);
     }
     result = manualScanSummary(result);
-    const completed = rememberManualUpdate(run.ownerUid, result, showFollowerUpdateResult);
-    if (panelRoot !== run.root) {
+    const completed = rememberManualUpdate(run.ownerUid, "followers", result, showFollowerUpdateResult);
+    if (!manualProgressIsCurrent(run)) {
       // A cancellation the user asked for needs no later reminder.
       if (result.failureKind !== "FOLLOWER_SCAN_CANCELLED") {
         unseenManualFollowerResult = { ownerUid: run.ownerUid, result };
@@ -1442,68 +1846,6 @@
       return;
     }
     completed.open();
-  }
-
-  function showAllUpdateProgress(run) {
-    const body = showPanel("一键全部更新");
-    const stageDesc = createElement(
-      "p",
-      "第 1 / 2 步：正在读取可见关注（关系雷达），请保持页面打开。"
-    );
-    stageDesc.setAttribute("role", "status");
-    const stage1Note = createElement("p", "", "wfr-muted");
-    stage1Note.hidden = true;
-    body.append(stageDesc, createElement("div", null, "wfr-progress"), stage1Note);
-    const tracker = appendProgressRows(body, PROGRESS_FIELDS);
-    const cancelButton = createElement("button", "取消", "wfr-button");
-    cancelButton.type = "button";
-    if (allCancelRequested) {
-      cancelButton.disabled = true;
-      cancelButton.textContent = "正在取消…";
-    }
-    cancelButton.addEventListener("click", () => {
-      allCancelRequested = true;
-      cancelButton.disabled = true;
-      cancelButton.textContent = "正在取消…";
-      run.cancel();
-    });
-    const actions = createElement("div", null, "wfr-actions");
-    actions.append(cancelButton);
-    body.append(actions);
-    return {
-      setStage(stage, radarResult) {
-        if (stage === 2) {
-          stageDesc.textContent =
-            "第 2 / 2 步：正在读取 API 可见粉丝（粉丝快照），请保持页面打开。";
-          if (radarResult && radarResult.ok) {
-            stage1Note.textContent = radarResult.baselineCreated
-              ? "第 1 步已完成：关系雷达首次基线已保存。"
-              : `第 1 步已完成：关系雷达发现 ${radarResult.newEvents.length} 个新事件。`;
-            stage1Note.hidden = false;
-          }
-          tracker.setFields(FOLLOWER_PROGRESS_FIELDS);
-        } else {
-          stageDesc.textContent =
-            "第 1 / 2 步：正在读取可见关注（关系雷达），请保持页面打开。";
-          stage1Note.hidden = true;
-          tracker.setFields(PROGRESS_FIELDS);
-        }
-      },
-      reportProgress(progress) {
-        tracker.report(progress);
-      },
-    };
-  }
-
-  function attachAllProgress(run) {
-    run.ui = showAllUpdateProgress(run);
-    run.root = panelRoot;
-    if (run.stage === 2) {
-      run.ui.setStage(2, run.radarResult);
-    }
-    if (run.latest !== null) {
-      run.ui.reportProgress(run.latest);
-    }
   }
 
   function showAllUpdateResult(combined) {
@@ -1594,7 +1936,7 @@
     const startOwner = determineCurrentUid();
     if (manualAllRun !== null) {
       if (startOwner.ok && startOwner.uid === manualAllRun.ownerUid) {
-        attachAllProgress(manualAllRun);
+        attachManualProgress(manualAllRun);
       } else {
         showFailure("一键全部更新", {
           failureKind: "UPDATE_ALREADY_RUNNING",
@@ -1608,27 +1950,16 @@
       });
       return;
     }
-    allCancelRequested = false;
-    let activeController = new AbortController();
-    const run = {
-      ownerUid: startOwner.ok ? startOwner.uid : null,
-      stage: 1,
-      latest: null,
-      radarResult: null,
-      ui: null,
-      root: null,
-      cancel: () => activeController.abort(),
-    };
+    const run = createManualScan(startOwner, "all");
     manualAllRun = run;
     unseenManualAllResult = null;
     unseenManualRadarResult = null;
     unseenManualFollowerResult = null;
-    attachAllProgress(run);
+    attachManualProgress(run);
 
     let radarResult;
     let followerResult = null;
     let followerSkippedReason = null;
-    let cancelledFlag = false;
 
     updateRunning = true;
     async function scanBoth() {
@@ -1636,12 +1967,11 @@
         radarResult = await performUpdate(
           (progress) => {
             if (run.stage !== 1) return;
-            run.latest = progress;
-            run.ui.reportProgress(progress);
+            reportManualProgress(run, progress);
           },
           null,
-          () => allCancelRequested,
-          { cancelSignal: activeController.signal }
+          run.isCancelled,
+          { cancelSignal: run.signal }
         );
       } catch (error) {
         radarResult = {
@@ -1655,9 +1985,8 @@
 
       run.radarResult = radarResult;
       refreshUnreadBadge();
-      cancelledFlag = allCancelRequested;
 
-      if (cancelledFlag || radarResult.failureKind === "RADAR_SCAN_CANCELLED") {
+      if ((radarResult.ok && run.isCancelled()) || radarResult.failureKind === "RADAR_SCAN_CANCELLED") {
         followerSkippedReason = "CANCELLED";
       } else if (!radarResult.ok) {
         followerSkippedReason = "RADAR_FAILED";
@@ -1677,19 +2006,16 @@
           // Enter Stage 2 synchronously before awaiting so no task slips in.
           followerUpdateRunning = true;
           run.stage = 2;
-          run.latest = null;
-          activeController = new AbortController();
-          if (allCancelRequested) activeController.abort();
-          if (run.ui !== null) run.ui.setStage(2, radarResult);
+          reportManualProgress(run, null);
+          refreshOpenToolkitHome();
           try {
             followerResult = await performFollowerUpdate(
               (progress) => {
                 if (run.stage !== 2) return;
-                run.latest = progress;
-                run.ui.reportProgress(progress);
+                reportManualProgress(run, progress);
               },
-              () => allCancelRequested,
-              { cancelSignal: activeController.signal }
+              run.isCancelled,
+              { cancelSignal: run.signal }
             );
           } catch (error) {
             followerResult = {
@@ -1700,7 +2026,6 @@
           } finally {
             followerUpdateRunning = false;
           }
-          cancelledFlag = cancelledFlag || allCancelRequested;
         }
       }
       return { ok: true };
@@ -1715,8 +2040,8 @@
     } finally {
       updateRunning = false;
       followerUpdateRunning = false;
-      allCancelRequested = false;
       manualAllRun = null;
+      if (launcherStatusOwnerUid === run.ownerUid) setLauncherStatus(LAUNCHER_LABEL);
     }
 
     const combined = {
@@ -1730,16 +2055,16 @@
       followerResult: manualScanSummary(followerResult),
       followerSkippedReason,
     };
-    const completed = rememberManualUpdate(run.ownerUid, combined, showAllUpdateResult);
+    const completed = rememberManualUpdate(run.ownerUid, "all", combined, showAllUpdateResult);
     const radarCancelled =
       radarResult && radarResult.failureKind === "RADAR_SCAN_CANCELLED";
     const followerCancelled =
       (followerResult &&
         followerResult.failureKind === "FOLLOWER_SCAN_CANCELLED") ||
       (radarResult && radarResult.ok && followerSkippedReason === "CANCELLED");
-    const cancelled = Boolean(radarCancelled || followerCancelled || cancelledFlag);
+    const cancelled = Boolean(radarCancelled || followerCancelled);
 
-    if (panelRoot !== run.root) {
+    if (!manualProgressIsCurrent(run)) {
       if (!cancelled) {
         unseenManualAllResult = { ownerUid: run.ownerUid, result: combined };
       }
@@ -1762,11 +2087,19 @@
     completed.open();
   }
 
-  // Local notification housekeeping only, run inside the follower state lock. The
-  // state is read fresh here, so a Snapshot or new events written by another tab
-  // are preserved: latestSnapshot and every other baseline field are carried over
-  // and only the requested events are dropped.
-  async function writeFollowerEventsOnly(ownerUid, nextEvents) {
+  // Backups may reuse an ID for a different observation. The read flag is
+  // mutable and is excluded from an otherwise exact identity check.
+  function sameRelationshipEvent(a, b) {
+    if (!a || !b || a.id !== b.id || a.type !== b.type || a.displayName !== b.displayName) return false;
+    if (hasOwn(FOLLOWER_EVENT_LABELS, a.type)) return a.uid === b.uid && a.observedAt === b.observedAt;
+    return a.subjectUid === b.subjectUid && a.detectedAt === b.detectedAt &&
+      (a.type !== EVENT.SCREEN_NAME_CHANGED || (a.previous.screenName === b.previous.screenName &&
+        a.current.screenName === b.current.screenName));
+  }
+
+  // Preserve the current snapshot and any new events written by another tab.
+  async function clearFollowerEvents(ownerUid, confirmed) {
+    const targets = new Map(confirmed.map((event) => [event.id, event]));
     return await withFollowerStateLock(ownerUid, async () => {
       const current = determineCurrentUid();
       if (!current.ok || current.uid !== ownerUid) {
@@ -1774,40 +2107,19 @@
       }
       const fresh = loadFollowerState(ownerUid);
       if (!fresh.ok) return fresh;
+      const retained = fresh.state.events.filter((entry) => !sameRelationshipEvent(entry, targets.get(entry.id)));
+      if (fresh.state.events.length - retained.length !== targets.size) {
+        return { ok: false, failureKind: "CONCURRENT_MODIFICATION" };
+      }
       const next = {
-        schemaVersion: fresh.state.schemaVersion,
-        ownerUid: fresh.state.ownerUid,
-        latestSnapshot: fresh.state.latestSnapshot,
-        events: nextEvents(fresh.state.events),
+        ...fresh.state,
+        events: retained,
       };
       const persisted = persistFollowerState(ownerUid, next, fresh.raw);
       if (!persisted.ok) return persisted;
+      if (activeProfileContext || profileFriendNotesContext) setTimeout(() => refreshActiveProfile(ownerUid), 0);
       return { ok: true, state: next };
     });
-  }
-
-  async function clearFollowerEvent(ownerUid, eventId) {
-    return await writeFollowerEventsOnly(ownerUid, (events) =>
-      events.filter((event) => event.id !== eventId)
-    );
-  }
-
-  // Clears exactly the events the user confirmed, identified by the stored event
-  // id. Anything that appeared after the confirmation was rendered — including
-  // events another tab produced meanwhile — is kept, because the user never saw
-  // it and never agreed to discard it.
-  async function clearFollowerEvents(ownerUid, eventIds) {
-    const targeted = new Set(eventIds);
-    return await writeFollowerEventsOnly(ownerUid, (events) =>
-      events.filter((event) => !targeted.has(event.id))
-    );
-  }
-
-  function compareFollowerEventsNewestFirst(left, right) {
-    return (
-      Date.parse(right.observedAt) - Date.parse(left.observedAt) ||
-      right.id.localeCompare(left.id)
-    );
   }
 
   const FOLLOWER_EVENT_EXPORT_COLUMNS = Object.freeze([
@@ -1844,17 +2156,12 @@
       lines.push("暂无匹配的粉丝变化事件。", "");
       return lines.join("\n");
     }
-    lines.push(
-      ...buildExportMarkdownTable(
-        FOLLOWER_EVENT_EXPORT_COLUMNS,
-        buildFollowerEventExportRows(events)
-      ),
-      ""
-    );
-    return lines.join("\n");
+    return lines.concat(buildExportMarkdownTable(
+      FOLLOWER_EVENT_EXPORT_COLUMNS, buildFollowerEventExportRows(events)
+    ), "").join("\n");
   }
 
-  function matchesFollowerEventQuery(event, query, notesByUid = null) {
+  function matchesFollowerEventQuery(event, query, notesByUid = null, facts = null) {
     const needle = String(query || "").trim().toLowerCase();
     if (needle === "") return true;
     if (
@@ -1864,7 +2171,7 @@
     ) {
       return true;
     }
-    return [event.displayName, event.uid].some(
+    return Boolean(facts?.matchingName(event.uid, needle)) || [event.displayName, event.uid].some(
       (value) => typeof value === "string" && value.toLowerCase().includes(needle)
     );
   }
@@ -1898,13 +2205,15 @@
                 ? rawView.scrollTop
                 : 0,
           };
+    if (!isCurrentOwner(ownerUid)) return showToolkitHome();
     const body = showPanel("粉丝变化", true);
+    body.classList.add("wfr-directory");
     let events;
+    let facts;
     let matching;
     let stateSummaryNodes = [];
     let shownLimit = view.shown;
-    const notesLoaded = loadFriendNotesState(ownerUid);
-    const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
+    let notedUids;
     const listActions = createElement("div", null, "wfr-actions");
     const clearAllButton = createElement(
       "button",
@@ -1924,10 +2233,10 @@
     const clearAllPanel = createElement("div", null, "wfr-batch-panel");
     const search = createElement("input", null, "wfr-search");
     search.type = "search";
-    search.placeholder = "搜索昵称、UID 或友人备注/标签";
-    search.setAttribute("aria-label", "搜索昵称、UID 或友人备注/标签");
+    search.placeholder = "搜索昵称、旧昵称、UID 或友人备注/标签";
+    search.setAttribute("aria-label", "搜索昵称、旧昵称、UID 或友人备注/标签");
     search.value = view.query;
-    const filterRow = createElement("div", null, "wfr-filter-row");
+    const filterRow = createElement("div", null, "wfr-search-row");
     const typeSelect = createElement("select", null, "wfr-select");
     typeSelect.setAttribute("aria-label", "按粉丝变化类型筛选");
     for (const [value, label] of [
@@ -1939,7 +2248,7 @@
       typeSelect.append(option);
     }
     typeSelect.value = view.type;
-    filterRow.append(typeSelect);
+    filterRow.append(search, typeSelect);
     const summary = createElement("p", "", "wfr-muted");
     summary.setAttribute("role", "status");
     summary.setAttribute("aria-live", "polite");
@@ -1953,11 +2262,11 @@
     const moreButton = createElement("button", "加载更多", "wfr-button");
     moreButton.type = "button";
     moreActions.append(moreButton);
+    summary.classList.add("wfr-list-summary");
     body.append(
-      search,
       filterRow,
-      summary,
       listActions,
+      summary,
       clearAllPanel,
       status,
       emptyNote,
@@ -1968,28 +2277,45 @@
     const renderedCards = new Map();
 
     function applyState(nextState) {
-      events = [...nextState.events].sort(compareFollowerEventsNewestFirst);
-      const facts = createElement("div");
-      const snapshot = nextState.latestSnapshot;
-      addLine(facts, "已有快照", snapshot ? "是" : "否");
-      if (snapshot) {
-        addLine(facts, "上次成功更新", formatTime(snapshot.capturedAt));
-        addLine(facts, "API 可见粉丝", snapshot.uniqueRecordCount);
+      const notes = loadFriendNotesState(ownerUid);
+      const nextNotes = notes.ok ? notes.state.notes : null;
+      if (renderedCards.size) {
+        const previous = new Map(events.filter((event) => renderedCards.has(event.id)).map((event) => [event.id, event]));
+        for (const event of nextState.events) {
+          const { id, uid } = event;
+          const card = renderedCards.get(id);
+          if (!card || (sameRelationshipEvent(event, previous.get(id)) && Boolean(nextNotes) === Boolean(notedUids) &&
+              friendNoteRecordToken(notedUids?.[uid] ?? null) === friendNoteRecordToken(nextNotes?.[uid] ?? null))) continue;
+          list.removeChild(card);
+          renderedCards.delete(id);
+        }
       }
-      addLine(facts, "变化事件", events.length);
-      appendFollowerVisibilityNote(facts, snapshot);
+      notedUids = nextNotes;
+      events = sortEventsNewestFirst(nextState.events, "observedAt");
+      const radar = loadState(ownerUid);
+      facts = buildProfileLocalFactsIndex(radar.ok ? radar.state : null, nextState);
+      const summaryRoot = createElement("div");
+      const snapshot = nextState.latestSnapshot;
+      addLine(summaryRoot, "已有快照", snapshot ? "是" : "否");
+      if (snapshot) {
+        addLine(summaryRoot, "上次成功更新", formatTime(snapshot.capturedAt));
+        addLine(summaryRoot, "API 可见粉丝", snapshot.uniqueRecordCount);
+      }
+      addLine(summaryRoot, "变化事件", events.length);
+      appendFollowerVisibilityNote(summaryRoot, snapshot);
+      if (!radar.ok) appendHistoryWarning(summaryRoot);
       for (const node of stateSummaryNodes) body.removeChild(node);
-      stateSummaryNodes = [...facts.children];
-      for (const node of stateSummaryNodes) body.insertBefore(node, search);
+      stateSummaryNodes = [...summaryRoot.children];
+      for (const node of stateSummaryNodes) body.insertBefore(node, filterRow);
     }
 
-    function captureReturnToFollowerEvents(focusEventId) {
+    function captureReturnToFollowerEvents(focusEvent, focusTimeline = false) {
       const savedView = {
         query: search.value,
         type: typeSelect.value,
         shown: shownLimit,
         scrollTop: Number(body.scrollTop) || 0,
-        focusEventId,
+        focusEvent, focusTimeline,
       };
       return () => {
         const current = determineCurrentUid();
@@ -2010,14 +2336,18 @@
 
     // Reconcile on data or filter changes. Pagination and export reuse this
     // exact result until the next change.
-    function filterEventsAndSync() {
+    function filterEventsAndSync(focusEvent) {
       const selectedType = typeSelect.value;
       const query = search.value;
       matching = events.filter(
         (event) =>
           (selectedType === "ALL" || event.type === selectedType) &&
-          matchesFollowerEventQuery(event, query, notedUids)
+          matchesFollowerEventQuery(event, query, notedUids, facts)
       );
+      if (focusEvent) {
+        const index = matching.findIndex((event) => sameRelationshipEvent(event, focusEvent));
+        if (index >= shownLimit && index < shownLimit + FRIEND_NOTES_PAGE_SIZE) shownLimit += FRIEND_NOTES_PAGE_SIZE;
+      }
       const visibleDesired = matching.slice(0, shownLimit);
       const visibleIds = new Set(visibleDesired.map((event) => event.id));
       for (const [id, node] of [...renderedCards]) {
@@ -2031,6 +2361,7 @@
           card = buildEventCard(event);
           renderedCards.set(event.id, card);
         }
+        syncPersonDetails(card, event);
         const atIndex = list.children[index];
         if (!atIndex) list.append(card);
         else if (atIndex !== card) list.insertBefore(card, atIndex);
@@ -2076,6 +2407,8 @@
           status.textContent = "无法确认仍是原登录账号。请重新打开粉丝变化。";
         } else if (result.failureKind === "STATE_LOCK_UNAVAILABLE") {
           status.textContent = "变化事件暂时无法安全保存，请稍后重试。";
+        } else if (result.failureKind === "CONCURRENT_MODIFICATION") {
+          status.textContent = "记录已在其他页面更改，未清除。请重新打开粉丝变化核对。";
         } else {
           status.textContent = "未能确认保存结果。请重新打开粉丝变化核对记录。";
         }
@@ -2087,17 +2420,25 @@
       return true;
     }
 
+    function syncPersonDetails(card, event) {
+      const alias = card.querySelector(".wfr-alias");
+      alias.textContent = matchedNameHint(facts, event.uid, search.value, event.displayName);
+      const count = facts.eventCount(event.uid);
+      card.querySelector(".wfr-timeline-action").textContent = `关系时间线（${count} 条事件）`;
+    }
+
     function buildEventCard(event) {
-      const item = createElement("article", null, "wfr-event");
-      item.append(
-        createElement(
-          "h3",
-          FOLLOWER_EVENT_LABELS[event.type] || event.type
-        )
+      const item = createElement("article", null, "wfr-event wfr-person-row");
+      const head = createElement("div", null, "wfr-person-head");
+      const observed = createElement("time", formatTime(event.observedAt), "wfr-observed");
+      observed.dateTime = event.observedAt;
+      head.append(
+        createElement("h3", event.displayName?.trim() || event.uid),
+        createElement("small", `UID ${event.uid}`, "wfr-uid"),
+        observed
       );
-      addLine(item, "时间", formatTime(event.observedAt));
-      addLine(item, "账号", event.displayName || event.uid);
-      addLine(item, "UID", event.uid);
+      item.append(head, createElement("p", FOLLOWER_EVENT_LABELS[event.type], "wfr-change-line"),
+        createElement("p", "", "wfr-alias"));
       if (event.type === FOLLOWER_EVENT.VISIBLE_FOLLOWER_DISAPPEARED) {
         item.append(
           createElement(
@@ -2111,12 +2452,13 @@
         appendFriendNoteInlineSummary(item, notedUids[event.uid]);
       }
       const actions = createElement("div", null, "wfr-actions");
-      const clearButton = createElement("button", "清除这条", "wfr-button");
+      const clearButton = createElement("button", "清除这条", "wfr-button wfr-clear-event");
       clearButton.type = "button";
       clearButton.addEventListener("click", async () => {
         clearButton.disabled = true;
-        const result = await clearFollowerEvent(ownerUid, event.id);
+        const result = await clearFollowerEvents(ownerUid, [event]);
         if (!panelRoot?.contains(body)) return;
+        if (!isCurrentOwner(ownerUid)) return showToolkitHome();
         const restoreFocus = document.activeElement === document.body || item.contains(document.activeElement);
         clearButton.disabled = false;
         if (!applyLocalWrite(result)) {
@@ -2130,14 +2472,19 @@
         if (restoreFocus) {
           // Find the cleared event's place in the refreshed order. New events
           // from another tab can shift the positions of all its neighbors.
+          const removed = { event, time: Date.parse(event.observedAt) };
           const neighbor = visibleEvents.find(
-            (candidate) => compareFollowerEventsNewestFirst(candidate, event) > 0
+            (candidate) => compareEventTimes({ event: candidate, time: Date.parse(candidate.observedAt) }, removed) > 0
           ) || visibleEvents[visibleEvents.length - 1];
           const target = neighbor ? renderedCards.get(neighbor.id).querySelector("a") : emptyNote;
           target.focus();
         }
       });
-      actions.append(clearButton, createFriendNoteProfileLink(event.uid));
+      const timeline = createFriendNoteButton("", "wfr-button wfr-timeline-action");
+      timeline.addEventListener("click", () =>
+        showTimeline(ownerUid, event.uid, captureReturnToFollowerEvents(event, true))
+      );
+      actions.append(timeline, createFriendNoteProfileLink(event.uid));
       if (notedUids !== null) {
         const noteButton = createElement(
           "button",
@@ -2146,10 +2493,11 @@
         );
         noteButton.type = "button";
         noteButton.addEventListener("click", () => {
-          showFriendNoteDetail(ownerUid, event.uid, null, captureReturnToFollowerEvents(event.id));
+          showFriendNoteDetail(ownerUid, event.uid, null, captureReturnToFollowerEvents(event));
         });
         actions.append(noteButton);
       }
+      actions.append(clearButton);
       item.append(actions);
       return item;
     }
@@ -2169,8 +2517,6 @@
       deliverTableExport({
         panelTitle: "已请求浏览器下载粉丝变化",
         failureTitle: "导出粉丝变化",
-        successText:
-          "粉丝变化文件已交给浏览器下载，保存位置及最终文件名由浏览器下载设置决定。",
         formatLabel: isCsv ? "CSV" : "Markdown",
         filename,
         mimeType: isCsv
@@ -2195,15 +2541,18 @@
       exportFilteredFollowerEvents("markdown")
     );
     function resetFilteredList() {
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
       shownLimit = FRIEND_NOTES_PAGE_SIZE;
       filterEventsAndSync();
     }
     typeSelect.addEventListener("change", resetFilteredList);
     onCommittedInput(search, resetFilteredList);
     bindLoadMore(moreButton, list, () => {
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
       shownLimit += FRIEND_NOTES_PAGE_SIZE;
       for (const event of matching.slice(renderedCards.size, shownLimit)) {
         const card = buildEventCard(event);
+        syncPersonDetails(card, event);
         renderedCards.set(event.id, card);
         list.append(card);
       }
@@ -2236,13 +2585,14 @@
       });
       // The identities the user is actually confirming, captured while the
       // confirmation is shown. Only these are cleared.
-      const confirmedIds = events.map((event) => event.id);
+      const confirmed = events;
       confirm.addEventListener("click", async () => {
         if (hasActiveFilter() || !clearAllPanel.contains(confirmation)) return;
         cancel.disabled = true;
         confirm.disabled = true;
-        const result = await clearFollowerEvents(ownerUid, confirmedIds);
+        const result = await clearFollowerEvents(ownerUid, confirmed);
         if (!panelRoot?.contains(body)) return;
+        if (!isCurrentOwner(ownerUid)) return showToolkitHome();
         const restoreFocus = confirmation.contains(document.activeElement) || document.activeElement === document.body;
         if (applyLocalWrite(result)) resetFilteredList();
         else clearNode(clearAllPanel);
@@ -2259,16 +2609,20 @@
     });
 
     applyState(state);
-    filterEventsAndSync();
+    watchRelationshipPanel(body, ownerUid, () => captureReturnToFollowerEvents()());
+    const visible = filterEventsAndSync(rawView.focusEvent);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
-    if (typeof rawView.focusEventId === "string") {
-      const noteButton = renderedCards.get(rawView.focusEventId)?.querySelector(".wfr-follower-event-note");
-      (noteButton || (search.hidden ? emptyNote : search)).focus();
+    if (rawView.focusEvent) {
+      const selector = rawView.focusTimeline ? ".wfr-timeline-action" : ".wfr-follower-event-note";
+      const restored = visible.find((event) => sameRelationshipEvent(event, rawView.focusEvent));
+      const target = restored && renderedCards.get(restored.id)?.querySelector(selector);
+      (target || (search.hidden ? emptyNote : search)).focus();
     }
   }
 
   function viewFollowerEvents(viewState) {
     const owner = determineCurrentUid();
+    if (owner.ok && deferRelationshipView(owner.uid, () => viewFollowerEvents(viewState))) return;
     const loaded = owner.ok ? loadFollowerState(owner.uid) : owner;
     if (!loaded.ok) {
       const body = showPanel("读取粉丝变化失败", true);

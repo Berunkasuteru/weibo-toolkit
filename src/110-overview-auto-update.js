@@ -55,7 +55,8 @@
     records,
     filter,
     query,
-    notesByUid = null
+    notesByUid = null,
+    facts = null
   ) {
     const mode =
       filter === "MUTUAL" || filter === "ONE_WAY" ? filter : "ALL";
@@ -71,7 +72,7 @@
       ) {
         return true;
       }
-      return [record.screenName, record.remark, record.uid].some(
+      return Boolean(facts?.matchingName(record.uid, needle)) || [record.screenName, record.remark, record.uid].some(
         (value) =>
           typeof value === "string" && value.toLowerCase().includes(needle)
       );
@@ -107,6 +108,7 @@
       return;
     }
     const ownerUid = uidResult.uid;
+    if (deferRelationshipView(ownerUid, () => showRelationshipOverview(viewState))) return;
     const loaded = loadState(ownerUid);
     if (!loaded.ok) {
       showFailure("关系概览", loaded);
@@ -117,7 +119,7 @@
     const overview = deriveRelationshipOverview(loaded.state);
     const body = showPanel("关系概览", true);
 
-    body.append(createElement("h3", "当前状态"));
+    body.classList.add("wfr-directory");
     if (overview.current === null) {
       body.append(
         createElement(
@@ -127,41 +129,30 @@
         )
       );
     } else {
-      addLine(body, "快照时间", formatTime(overview.current.capturedAt));
-      addLine(body, "API 可见关注", overview.current.visibleFollowing);
-      addLine(body, "互相关注", overview.current.mutual);
-      addLine(body, "单向关注", overview.current.oneWay);
-      body.append(
-        createElement(
-          "p",
-          "“单向关注”指你关注了对方，但在最近一次快照中未观察到对方关注你。",
-          "wfr-muted"
-        )
-      );
+      body.append(createElement("p", `当前关注名单 · 快照 ${formatMinute(overview.current.capturedAt)}`, "wfr-directory-lead"));
     }
 
-    body.append(createElement("h3", "历史事件次数"));
-    addLine(body, "事件总数", overview.totalEvents);
-    addLine(body, "未读事件", overview.unreadEvents);
+    const history = createElement("details", null, "wfr-scan-details wfr-overview-history");
+    history.open = viewState?.historyOpen === true;
+    history.append(createElement("summary", `历史事件次数 · 关系雷达 ${overview.totalEvents} 条，未读 ${overview.unreadEvents} 条`));
     for (const type of Object.values(EVENT)) {
-      addLine(body, EVENT_LABELS[type], overview.historicalEventCounts[type]);
+      addLine(history, EVENT_LABELS[type], overview.historicalEventCounts[type]);
     }
-    body.append(
-      createElement(
-        "p",
-        "统计的是事件次数，不是人数。",
-        "wfr-muted"
-      )
-    );
+    body.append(history);
+    watchRelationshipPanel(body, ownerUid, () => showRelationshipOverview({ ...view, historyOpen: history.open }));
 
     if (overview.current !== null && loaded.state.latestSnapshot !== null) {
       const records = loaded.state.latestSnapshot.records;
-      const historyCounts = countEventsBySubject(loaded.state.events);
+      const followers = loadFollowerState(ownerUid);
+      const facts = buildProfileLocalFactsIndex(loaded.state, followers.ok ? followers.state : null);
+      if (!followers.ok) appendHistoryWarning(body);
       const notesLoaded = loadFriendNotesState(ownerUid);
       const notedUids = notesLoaded.ok ? notesLoaded.state.notes : null;
 
-      body.append(createElement("h3", "当前关注名单"));
-      const filterRow = createElement("label", "关系筛选：", "wfr-row");
+      const filterRow = createElement("div", null, "wfr-overview-filters");
+      filterRow.setAttribute("role", "group");
+      filterRow.setAttribute("aria-label", "按关系状态筛选");
+      const shortcuts = new Map();
       const filterSelect = createElement("select", null, "wfr-select");
       filterSelect.setAttribute("aria-label", "按关系状态筛选");
       for (const [value, label] of [
@@ -173,20 +164,27 @@
         option.value = value;
         option.selected = value === view.filter;
         filterSelect.append(option);
+        const shortcut = createFriendNoteButton(label, "wfr-button wfr-relation-filter");
+        shortcut.addEventListener("click", () => {
+          filterSelect.value = value;
+          changeFilter();
+        });
+        shortcuts.set(value, shortcut);
+        filterRow.append(shortcut);
       }
       filterSelect.value =
         view.filter === "MUTUAL" || view.filter === "ONE_WAY"
           ? view.filter
           : "ALL";
       filterRow.append(filterSelect);
-      body.append(filterRow);
+      body.append(filterRow, createElement("p", "单向关注指你关注了对方，但最近快照未显示对方关注你。", "wfr-muted wfr-list-summary"));
 
       const search = createElement("input", null, "wfr-search");
       search.type = "search";
-      search.placeholder = "搜索昵称、微博备注、UID 或友人备注/标签";
+      search.placeholder = "搜索昵称、旧昵称、微博备注、UID 或友人备注/标签";
       search.setAttribute("aria-label", "搜索当前关注名单");
       search.value = view.query;
-      body.append(search);
+      const tools = createElement("div", null, "wfr-search-row");
 
       const exportActions = createElement("div", null, "wfr-actions");
       const exportCsvButton = createElement("button", "导出当前名单 CSV", "wfr-button");
@@ -198,9 +196,10 @@
       exportCsvButton.type = "button";
       exportMdButton.type = "button";
       exportActions.append(exportCsvButton, exportMdButton);
-      body.append(exportActions);
+      tools.append(search, exportActions);
+      body.append(tools);
 
-      const summary = createElement("p", "", "wfr-muted");
+      const summary = createElement("p", "", "wfr-muted wfr-list-summary");
       summary.setAttribute("role", "status");
       summary.setAttribute("aria-live", "polite");
       const list = createElement("div", null, "wfr-event-list");
@@ -212,19 +211,23 @@
 
       let matching = [];
       let shown = 0;
-      const captureReturnToOverview = () => {
+      const captureReturnToOverview = (focusUid, focusAction) => {
         const savedView = {
+          historyOpen: history.open,
           filter: filterSelect.value,
           query: String(search.value || ""),
           shown: Math.max(FRIEND_NOTES_PAGE_SIZE, shown),
           scrollTop: Number(body.scrollTop) || 0,
         };
-        return () => showRelationshipOverview(savedView);
+        return ownerBackAction(ownerUid, () => showRelationshipOverview({ ...savedView, focusUid, focusAction }));
       };
+      watchRelationshipPanel(body, ownerUid, () => captureReturnToOverview()());
 
       function buildRecordCard(record) {
-        const item = createElement("article", null, "wfr-event");
-        item.append(
+        const item = createElement("article", null, "wfr-event wfr-person-row");
+        const head = createElement("div", null, "wfr-person-head");
+        item.append(head);
+        head.append(
           createElement(
             "h3",
             `${record.screenName} · ${
@@ -232,16 +235,18 @@
             }`
           )
         );
-        addLine(item, "UID", record.uid);
+        head.append(createElement("small", `UID ${record.uid}`, "wfr-uid"));
+        const hint = matchedNameHint(facts, record.uid, view.query, record.screenName);
+        if (hint) item.append(createElement("p", hint, "wfr-alias"));
         if (typeof record.remark === "string" && record.remark.trim() !== "") {
-          addLine(item, "微博备注", record.remark);
+          item.append(createElement("p", `微博备注：${record.remark}`, "wfr-change-line"));
         }
         if (notedUids !== null && hasOwn(notedUids, record.uid)) {
           appendFriendNoteInlineSummary(item, notedUids[record.uid]);
         }
         const actions = createElement("div", null, "wfr-actions");
         actions.append(createFriendNoteProfileLink(record.uid));
-        const eventCount = historyCounts.get(record.uid) || 0;
+        const eventCount = facts.eventCount(record.uid);
         if (eventCount > 0) {
           const timelineButton = createElement(
             "button",
@@ -249,8 +254,9 @@
             "wfr-button"
           );
           timelineButton.type = "button";
+          timelineButton.classList.add("wfr-timeline-action");
           timelineButton.addEventListener("click", () =>
-            showTimeline(ownerUid, loaded.state, record.uid, captureReturnToOverview())
+            showTimeline(ownerUid, record.uid, captureReturnToOverview(record.uid, ".wfr-timeline-action"))
           );
           actions.append(timelineButton);
         }
@@ -261,8 +267,9 @@
             "wfr-button"
           );
           noteButton.type = "button";
+          noteButton.classList.add("wfr-note-action");
           noteButton.addEventListener("click", () =>
-            showFriendNoteDetail(ownerUid, record.uid, null, captureReturnToOverview())
+            showFriendNoteDetail(ownerUid, record.uid, null, captureReturnToOverview(record.uid, ".wfr-note-action"))
           );
           actions.append(noteButton);
         }
@@ -283,13 +290,18 @@
         initialShown = FRIEND_NOTES_PAGE_SIZE,
         initialScrollTop = 0
       ) {
+        if (!isCurrentOwner(ownerUid)) return showToolkitHome();
         clearNode(list);
         matching = filterOverviewFollowingRecords(
           records,
           view.filter,
           view.query,
-          notedUids
+          notedUids,
+          facts
         );
+        for (const [key, button] of shortcuts) {
+          button.setAttribute("aria-pressed", String(filterSelect.value === key));
+        }
         shown = 0;
         exportCsvButton.disabled = matching.length === 0;
         exportMdButton.disabled = matching.length === 0;
@@ -318,6 +330,7 @@
           extension
         );
         const savedView = {
+          historyOpen: history.open,
           filter: filterSelect.value,
           query: String(search.value || ""),
           shown: Math.max(FRIEND_NOTES_PAGE_SIZE, shown),
@@ -326,8 +339,6 @@
         deliverTableExport({
           panelTitle: "已请求浏览器下载关注名单",
           failureTitle: "导出关注名单",
-          successText:
-            "关注名单文件已交给浏览器下载，保存位置及最终文件名由浏览器下载设置决定。",
           formatLabel: isCsv ? "CSV" : "Markdown",
           filename,
           mimeType: isCsv
@@ -346,7 +357,7 @@
               ),
           countLabel: "已导出账号数",
           count: matching.length,
-          onBack: () => showRelationshipOverview(savedView),
+          onBack: ownerBackAction(ownerUid, () => showRelationshipOverview(savedView)),
         });
       }
 
@@ -357,20 +368,25 @@
         exportFilteredOverview("markdown")
       );
 
-      filterSelect.addEventListener("change", () => {
+      function changeFilter() {
         view.filter = filterSelect.value;
-        view.shown = FRIEND_NOTES_PAGE_SIZE;
-        view.scrollTop = 0;
         renderList();
-      });
+      }
+      filterSelect.addEventListener("change", changeFilter);
       onCommittedInput(search, () => {
         view.query = String(search.value || "");
         view.shown = FRIEND_NOTES_PAGE_SIZE;
         view.scrollTop = 0;
         renderList();
       });
-      bindLoadMore(moreButton, list, renderMore, "a");
+      bindLoadMore(moreButton, list, ownerBackAction(ownerUid, renderMore), "a");
       renderList(view.shown, view.scrollTop);
+      if (viewState?.focusUid) {
+        const index = matching.findIndex((record) => record.uid === viewState.focusUid);
+        if (index >= shown && index < shown + FRIEND_NOTES_PAGE_SIZE) renderMore();
+        const action = list.children[index]?.querySelector(viewState.focusAction);
+        (action || search).focus();
+      }
     }
   }
 
@@ -463,6 +479,14 @@
     return outcomeSaved ? notice : notice + "，结果记录未保存";
   }
 
+  function refreshAutomaticUpdateViews(ownerUid, attemptedAt) {
+    refreshOpenToolkitHome();
+    // A failed scan writes its outcome without committing a new snapshot.
+    if (attemptedAt !== null && relationshipPanel?.reload === showAutoUpdateSettings && isCurrentOwner(ownerUid)) {
+      announceRelationshipChange(ownerUid, true, "本页");
+    }
+  }
+
   async function checkAutomaticUpdate() {
     if (anyRelationshipTaskBusy()) return { ok: true, eligible: false, reason: "UPDATE_ALREADY_RUNNING" };
     const uidResult = determineCurrentUid();
@@ -516,7 +540,7 @@
           try {
             setLauncherStatus("关系雷达正在自动更新…", null, uidResult.uid);
             refreshOpenToolkitHome();
-            result = await performUpdate(null, () => {
+            result = await performUpdate((progress) => reportHomeProgress(uidResult.uid, progress), () => {
               const candidate = new Date().toISOString();
               const saved = saveLastAutomaticAttempt(uidResult.uid, candidate);
               if (saved.ok) attemptedAt = candidate;
@@ -531,6 +555,7 @@
           } finally {
             updateRunning = false;
             automaticUpdateOwnerUid = null;
+            automaticProgress = null;
           }
           // Outcome metadata is advisory: a failed record never downgrades the
           // durable scan result, but it must not be reported as a clean run.
@@ -548,7 +573,7 @@
             uidResult.uid
           );
           refreshUnreadBadge();
-          refreshOpenToolkitHome();
+          refreshAutomaticUpdateViews(uidResult.uid, attemptedAt);
           return result;
         }
       );
@@ -614,7 +639,7 @@
           try {
             setLauncherStatus("粉丝快照正在自动更新…", null, uidResult.uid);
             refreshOpenToolkitHome();
-            result = await performFollowerUpdate(null, null, {
+            result = await performFollowerUpdate((progress) => reportHomeProgress(uidResult.uid, progress), null, {
               beforeFirstRequest() {
                 const candidate = new Date().toISOString();
                 const saved = saveFollowerLastAutomaticAttempt(uidResult.uid, candidate);
@@ -631,6 +656,7 @@
           } finally {
             followerUpdateRunning = false;
             automaticUpdateOwnerUid = null;
+            automaticProgress = null;
           }
           // No attempt or outcome belongs to this account if the session
           // check failed before the first list request.
@@ -645,7 +671,7 @@
             AUTO_STATUS_DURATION_MS,
             uidResult.uid
           );
-          refreshOpenToolkitHome();
+          refreshAutomaticUpdateViews(uidResult.uid, attemptedAt);
           return result;
         }
       );
@@ -681,6 +707,7 @@
       showFailure("自动更新设置", uidResult);
       return;
     }
+    if (deferRelationshipView(uidResult.uid, () => showAutoUpdateSettings(notice))) return;
     const interval = loadAutoInterval(uidResult.uid);
     // The snapshot states only feed the read-only lines below. When one cannot
     // be read, its section says so and the settings (and the appearance
@@ -702,6 +729,7 @@
     );
 
     const body = showPanel("自动更新与外观", true);
+    watchRelationshipPanel(body, uidResult.uid, showAutoUpdateSettings);
     if (notice) body.append(createElement("p", notice, "wfr-success"));
 
     function appendAutoIntervalSection(config) {

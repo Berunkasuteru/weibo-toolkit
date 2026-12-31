@@ -19,7 +19,7 @@
   function anyFriendNoteEditorHasUnsavedChanges() {
     return Boolean(
       panelHoldsUnsavedNote() ||
-        [...suspendedProfileDrafts.values(), ...suspendedFeedDrafts.values()]
+        [...suspendedProfileDrafts.values(), ...suspendedPanelDrafts.values(), ...suspendedFeedDrafts.values()]
           .some((view) => view.editor.hasUnsavedChanges()) ||
         (profileFriendNotesContext !== null &&
           profileFriendNotesContext.editor &&
@@ -130,26 +130,31 @@
     };
   }
 
-  // Names Toolkit has actually recorded for this UID that differ from the name
-  // the page shows now, most recently recorded first. A difference is only a
-  // difference: it is never reported as a confirmed rename, and the page name
-  // is never added to the evidence.
-  function feedRecordedOtherNames(pageName, facts) {
-    if (typeof pageName !== "string" || pageName === "") return [];
-    const recorded = [];
-    if (facts.currentName !== null) recorded.push(facts.currentName);
-    recorded.push(...[...facts.historicalNames].reverse());
-    return recorded.filter(
-      (name, index) => name !== pageName && recorded.indexOf(name) === index
-    );
+  // Imported names have no length limit. Bound the fixed header and tooltip
+  // by Unicode code point, leaving the complete record in the scrollable body.
+  function feedNamePreview(name) {
+    const limit = 32;
+    if (name.length <= limit) return normalizeLatestRecommendedBadgeText(name);
+    const chars = Array.from(name.slice(0, limit * 2 + 1));
+    return normalizeLatestRecommendedBadgeText(chars.length > limit ? chars.slice(0, limit).join("") + "…" : name);
   }
 
-  function feedNicknameHintText(pageName, facts) {
-    const names = feedRecordedOtherNames(pageName, facts);
-    if (names.length === 0) return "";
-    return names.length === 1
-      ? `本地曾记录为：${names[0]}`
-      : `本地曾记录为：${names[0]} 等 ${names.length} 个`;
+  // Historical names are already unique and exclude currentName. Count
+  // differences without copying that history into every visible feed card.
+  function feedNicknameHintText(pageName, { currentName, historicalNames }) {
+    if (typeof pageName !== "string" || pageName === "") return "";
+    let latest = currentName === pageName ? null : currentName;
+    let count = latest === null ? 0 : 1;
+    for (let i = historicalNames.length - 1; i >= 0; i--) {
+      if (historicalNames[i] === pageName) continue;
+      latest ??= historicalNames[i];
+      count += 1;
+    }
+    if (!count) return "";
+    const name = feedNamePreview(latest);
+    return count === 1
+      ? `本地曾记录为：${name}`
+      : `本地曾记录为：${name} 等 ${count} 个`;
   }
 
   // One read of each state per activation, shared by every card. The verified
@@ -181,6 +186,10 @@
     if (runtime.data === null) {
       clearFeedFriendNoteEntries();
       return;
+    }
+    const card = feedFriendNoteCard;
+    if (card && card.ownerUid === runtime.ownerUid) {
+      card.renderFacts(feedFriendNoteFacts(card.subjectUid));
     }
     for (const entry of runtime.entries.values()) {
       renderFeedFriendNoteEntry(entry, entry.pageName);
@@ -222,10 +231,11 @@
     if (feedFriendNotes === null) {
       feedFriendNotes = {
         ownerUid: owner.uid,
-        data: loadFeedFriendNotesData(owner.uid),
+        data: null,
         entries: new Map(),
         stale: false,
       };
+      reloadFeedFriendNotesData();
     } else if (feedFriendNotes.stale && panelRoot === null) {
       reloadFeedFriendNotesData();
     }
@@ -242,7 +252,7 @@
     entry.pageName = pageName;
     if (entry.signature === signature) return;
     entry.signature = signature;
-    const who = pageName === null ? "这位作者" : pageName;
+    const who = pageName === null ? "这位作者" : feedNamePreview(pageName);
     entry.hasNote = hasNote;
     setToolkitClass(entry.button, FEED_FRIEND_NOTE_HAS_CLASS, hasNote);
     entry.button.setAttribute(
@@ -649,14 +659,7 @@
 
     const head = createElement("div", null, "wfr-feed-note-card-head");
     const title = createElement("p", null, "wfr-feed-note-card-title");
-    const shownName =
-      entry.pageName !== null
-        ? entry.pageName
-        : facts.currentName !== null
-          ? facts.currentName
-          : null;
-    if (shownName !== null) title.append(createElement("strong", shownName));
-    title.append(createElement("span", `UID ${subjectUid}`, "wfr-muted"));
+    const pageName = entry.pageName;
     const closeButton = createFriendNoteButton("关闭");
     closeButton.setAttribute("aria-label", "关闭友人档案卡片");
     head.append(title, closeButton);
@@ -674,26 +677,42 @@
     });
 
     const observed = createElement("div", null, "wfr-profile-notes-observed");
-    observed.append(
-      createElement(
-        "p",
-        "Toolkit 本地观察记录（非实时）",
-        "wfr-profile-notes-subhead"
-      )
-    );
-    const rows = friendNoteObservedRows(facts);
-    if (rows.length === 0) {
+    // The feed may refresh while a draft is open or docked. Update only
+    // the recorded facts for the original UID, never the editor or its token.
+    let factsSignature;
+    function renderFacts(latest) {
+      const signature = JSON.stringify(latest);
+      if (signature === factsSignature) return;
+      factsSignature = signature;
+      clearNode(title);
+      const shownName = pageName ?? latest.currentName;
+      if (shownName !== null) title.append(createElement("strong", feedNamePreview(shownName)));
+      title.append(createElement("span", `UID ${subjectUid}`, "wfr-muted"));
+      clearNode(observed);
       observed.append(
-        createElement(
-          "p",
-          "暂无此账号的本地昵称或关系记录。",
-          "wfr-profile-row"
-        )
+        createElement("p", "Toolkit 本地观察记录（非实时）", "wfr-profile-notes-subhead")
       );
+      const rows = friendNoteObservedRows(latest);
+      if (rows.length === 0) {
+        observed.append(createElement("p", "暂无此账号的本地昵称或关系记录。", "wfr-profile-row"));
+      }
+      for (const row of rows) {
+        if (row.names) {
+          observed.append(nicknameDisclosure(row.label, row.names));
+          continue;
+        }
+        if (row.value.length <= 120) {
+          addProfileLine(observed, row.label, row.value, row.exactTime);
+          continue;
+        }
+        const details = createElement("details", null, "wfr-profile-row");
+        const full = createElement("p", row.value);
+        if (row.exactTime) full.title = formatMinute(row.exactTime);
+        details.append(createElement("summary", row.label), full);
+        observed.append(details);
+      }
     }
-    for (const row of rows) {
-      addProfileLine(observed, row.label, row.value, row.exactTime);
-    }
+    renderFacts(facts);
 
     const actions = createElement(
       "div",
@@ -713,6 +732,7 @@
       ownerUid,
       subjectUid,
       editor,
+      renderFacts,
       root,
       notice,
       entry,

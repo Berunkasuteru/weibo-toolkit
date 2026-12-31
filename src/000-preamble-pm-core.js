@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Weibo Toolkit - Friend Radar
 // @namespace    local.weibo-toolkit
-// @version      0.14.2
+// @version      0.15.0
 // @description  Local-first Weibo toolkit with private friend notes, relationship tracking, follower tools, PM export, and optional page enhancements.
 // @name:zh-CN         Weibo Toolkit · 微博工具箱
 // @description:zh-CN  记录微博关注与粉丝变化，为好友添加私人备注和标签，筛选粉丝，导出单聊记录。支持页面净化，数据保存在本地。
@@ -12,6 +12,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        unsafeWindow
 // @run-at       document-idle
 // ==/UserScript==

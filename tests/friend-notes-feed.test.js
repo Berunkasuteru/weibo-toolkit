@@ -21,6 +21,7 @@ const {
 const NAMES = [
   "installLatestFeedRecommendationFilter",
   "reconcileCurrentPageFeed",
+  "markFeedFriendNotesStale",
   "resolveFeedAuthorIdentity",
   "feedNicknameHintText",
   "computeFeedFriendNoteCardPlacement",
@@ -540,6 +541,14 @@ async function nicknameMemory() {
       !RADAR_RAW.includes("岚在海边"),
     "the page's current nickname is never written as new evidence"
   );
+  await findButton(view.card(), "关闭").click();
+  const longName = "🌷".repeat(120);
+  view.browser.storage.set(radarKey(OWNER), RADAR_RAW.replaceAll("阿岚Lan", longName));
+  await view.entry(unnamed).click();
+  assert(view.entry(renamed).getAttribute("title").includes("🌷… 等 2 个") &&
+    view.card().querySelector(".wfr-feed-note-card-title").textContent.includes("🌷…") &&
+    view.card().querySelector("details")?.textContent.includes(longName),
+    "a long recorded name stays readable in full without filling the tooltip or the fixed card header");
 }
 
 async function cardAndQuickEdit() {
@@ -1025,6 +1034,29 @@ async function sameTabSync() {
     "opening a card re-reads the stored note"
   );
   assert(view.browser.fetchCalls === 0, "syncing sends no request");
+}
+
+async function openCardHistoryRefresh() {
+  const view = openFeed(FEED_ONLY);
+  const node = view.add({ uid: LAN, name: "阿岚" });
+  view.install();
+  await view.entry(node).click();
+  const card = view.card();
+  await findButton(card, "添加备注与标签").click();
+  const draft = textarea(card);
+  draft.value = "正在编辑";
+  await draft.dispatch("input");
+  view.browser.storage.set(radarKey(OWNER), RADAR_RAW);
+  view.tab.product.markFeedFriendNotesStale();
+  view.reconcile();
+  assert(view.hasHint(node) && card.textContent.includes("阿岚在路上") && !card.textContent.includes("暂无此账号"),
+    "the open feed card and entry pick up a newly recorded nickname together");
+  view.browser.storage.delete(radarKey(OWNER));
+  view.tab.product.markFeedFriendNotesStale();
+  view.reconcile();
+  assert(!view.hasHint(node) && !card.textContent.includes("阿岚在路上") && card.textContent.includes("暂无此账号") &&
+    textarea(card) === draft && draft.value === "正在编辑" && !view.browser.writes.length && !view.browser.fetchCalls,
+    "removing observations clears old names without replacing or saving the editor");
 }
 
 async function otherFeedFeatures() {
@@ -1597,6 +1629,7 @@ async function iconOnlyEntryAndNoInlineLayout() {
   await recycledNodes();
   await lifecycle();
   await sameTabSync();
+  await openCardHistoryRefresh();
   await otherFeedFeatures();
   console.log("friend notes feed invariants passed");
   // Auto-expand scroll tracking leaves a short idle timer behind.

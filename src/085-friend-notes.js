@@ -22,6 +22,7 @@
   // An SPA navigation can remove the host without closing the page. Retain
   // only dirty editors, with their original conflict tokens, in this tab.
   const suspendedProfileDrafts = new Map();
+  const suspendedPanelDrafts = new Map();
   let profileFriendNotesObserver = null;
   let profileFriendNotesDiscoveryTimer = null;
   let profileFriendNotesDiscoveryCount = 0;
@@ -172,6 +173,7 @@
     try {
       raw = GM_getValue(friendNotesStorageKey(ownerUid), null);
     } catch (error) {
+      invalidatePanelState("notes");
       return {
         ok: false,
         failureKind: "STORAGE_ERROR",
@@ -179,7 +181,7 @@
         errorName: error && error.name ? String(error.name) : "Error",
       };
     }
-    return friendNotesStateFromRaw(raw, ownerUid);
+    return readPanelState("notes", ownerUid, raw ?? null, friendNotesStateFromRaw);
   }
 
   // Owner-scoped cross-tab serialization, mirroring the other durable modules.
@@ -447,6 +449,98 @@
       .map(([tag]) => tag);
   }
 
+  // A full store may contain 24,000 distinct tags. Searching or paging the
+  // options must never change the applied filter or a reviewed removal list.
+  function createTagPicker(ownerUid, select, anchor, label) {
+    const pageSize = 100;
+    const finder = createElement("div", null, "wfr-tag-finder");
+    const prompt = createElement("span", "查找标签，选中后生效");
+    const input = createElement("input", null, "wfr-hygiene-input");
+    input.type = "search";
+    input.setAttribute("aria-label", "查找可选标签");
+    const prev = createFriendNoteButton("‹");
+    const next = createFriendNoteButton("›");
+    prev.setAttribute("aria-label", "上一页标签");
+    next.setAttribute("aria-label", "下一页标签");
+    const status = createElement("span");
+    status.setAttribute("role", "status");
+    finder.append(prompt, input, prev, status, next);
+    let tags = [];
+    let page = 0;
+    let pinned = null;
+
+    function render(selected) {
+      const needle = input.value.trim().toLowerCase();
+      const matches = needle ? tags.filter((tag) => tag.toLowerCase().includes(needle)) : tags;
+      const pages = Math.ceil(matches.length / pageSize);
+      page = Math.min(page, Math.max(0, pages - 1));
+      const visible = matches.slice(page * pageSize, (page + 1) * pageSize);
+      input.placeholder = `${tags.length} 个标签`;
+      status.textContent = pages ? `${page + 1}/${pages}` : "无匹配";
+      prev.disabled = page === 0;
+      next.disabled = page + 1 >= pages;
+      select.textContent = "";
+      pinned = null;
+      function append(value, text) {
+        const option = createElement("option", text);
+        option.value = value;
+        select.append(option);
+        return option;
+      }
+      append("", "全部标签");
+      if (selected && !visible.includes(selected)) {
+        pinned = append(selected, tags.includes(selected) ? label(selected) : `#${selected}（当前无记录）`);
+      }
+      for (const tag of visible) append(tag, label(tag));
+      select.value = selected;
+    }
+
+    select.addEventListener("change", () => {
+      if (pinned && pinned.value !== select.value) {
+        select.removeChild(pinned);
+        pinned = null;
+      }
+    });
+    onCommittedInput(input, ownerBackAction(ownerUid, () => {
+      page = 0;
+      render(select.value);
+    }));
+    for (const [button, step] of [[prev, -1], [next, 1]]) {
+      button.addEventListener("click", ownerBackAction(ownerUid, () => {
+        page += step;
+        render(select.value);
+        if (button.disabled) select.focus();
+      }));
+    }
+    return {
+      controls: [input, prev, next],
+      get view() {
+        return { query: input.value, page };
+      },
+      // Restore before loading options. The first render clamps the page if
+      // tags were removed while a detail or action log was open.
+      restore(view) {
+        if (!view) return;
+        input.value = view.query;
+        page = view.page;
+      },
+      set(options, selected, reset = false) {
+        if (tags === options && select.value === selected && !(reset && (page || input.value))) return;
+        tags = options;
+        if (reset || tags.length <= pageSize) {
+          input.value = "";
+          page = 0;
+        }
+        if (tags.length > pageSize) {
+          if (!finder.parentNode) anchor.parentNode.insertBefore(finder, anchor);
+        } else if (finder.parentNode) {
+          finder.parentNode.removeChild(finder);
+        }
+        render(selected);
+      },
+    };
+  }
+
   const FRIEND_NOTES_EXPORT_COLUMNS = Object.freeze([
     "UID",
     "当前记录昵称",
@@ -531,9 +625,11 @@
       });
     }
     if (facts.historicalNames.length > 0) {
+      const collapse = longNicknameList(facts.historicalNames);
       rows.push({
         label: "本地记录过的其他昵称",
-        value: facts.historicalNames.join("、"),
+        value: collapse ? null : facts.historicalNames.join("、"),
+        names: collapse ? facts.historicalNames : null,
         exactTime: null,
       });
     }
@@ -590,6 +686,12 @@
     return list;
   }
 
+  function buildTagPreview(tags) {
+    if (tags.length <= 3) return buildFriendNoteTagList(tags);
+    return accountDisclosure(`${tags[0]}、${tags[1]} 等 ${tags.length} 个标签`, "wfr-tag-preview",
+      (details) => details.append(buildFriendNoteTagList(tags)));
+  }
+
   function appendFriendNoteInlineSummary(container, noteRecord) {
     if (!noteRecord) return;
     const hasNoteText =
@@ -597,7 +699,7 @@
     const hasTags = Array.isArray(noteRecord.tags) && noteRecord.tags.length > 0;
     if (!hasNoteText && !hasTags) return;
     const box = createElement("div", null, "wfr-card-note-summary");
-    if (hasTags) box.append(buildFriendNoteTagList(noteRecord.tags));
+    if (hasTags) box.append(buildTagPreview(noteRecord.tags));
     if (hasNoteText) {
       box.append(
         createElement(
@@ -674,9 +776,8 @@
     }
   }
 
-  // Shared by the profile panel and the Toolkit detail view. options.guard may
-  // return a sentence explaining why saving is not allowed right now; a save is
-  // otherwise always attempted through saveFriendNote and its lock.
+  // Shared by the profile panel, the Toolkit detail view and feed cards.
+  // options.guard can block an action while the profile route is changing.
   // options.onSaved is called only after a save or delete actually changed the
   // stored profile. options.startInEdit opens straight into the edit form.
   // Returns { root, applySavedRecord, isEditing, hasUnsavedChanges }.
@@ -693,8 +794,10 @@
     let record = options.record;
     let baseToken = friendNoteRecordToken(record);
     let busy = false;
+    let refreshAfterSave = false;
     let mode = "view";
     let draftChanged = null;
+    let refreshConflict = null;
 
     const handle = {
       root,
@@ -709,22 +812,32 @@
       // nothing unsaved simply shows it. An open edit keeps both the typed
       // input and the token it started from, so its own save still goes through
       // the stale-edit check instead of silently replacing the newer version.
-      applySavedRecord(savedRecord) {
-        if (busy) return;
-        if (mode === "edit") {
-          setStatus(
-            "此档案刚在本页的其他位置保存了新内容。你的输入仍保留，保存时会进行冲突检查。"
-          );
+      applySavedRecord(savedRecord, remote = false) {
+        if (busy) {
+          if (remote) refreshAfterSave = true;
           return;
         }
+        if (remote && !canUseEditor()) return;
+        if (mode === "edit" && refreshConflict) return refreshConflict(savedRecord);
+        if (remote && friendNoteRecordToken(savedRecord) === baseToken) return;
+        if (mode === "edit") {
+          setStatus(remote ? "其他页面已更改此档案。已保留你的输入，保存时会检查冲突。"
+            : "此档案刚在本页的其他位置保存了新内容。你的输入仍保留，保存时会进行冲突检查。");
+          return;
+        }
+        if (remote && mode === "confirm-delete") {
+          setStatus("其他页面已更改此档案。请先取消删除，重新核对内容。", "wfr-error");
+          return;
+        }
+        const restoreFocus = remote && content.contains(document.activeElement);
         adopt(savedRecord);
-        renderView(false);
+        renderView(restoreFocus);
         setStatus("");
       },
     };
 
     function notifySaved(savedRecord) {
-      if (typeof options.onSaved === "function") {
+      if (typeof options.onSaved === "function" && isCurrentOwner(ownerUid)) {
         options.onSaved(ownerUid, subjectUid, savedRecord, handle);
       }
     }
@@ -734,13 +847,32 @@
       status.className = `${className || "wfr-muted"} wfr-note-status`;
     }
 
+    // Edit and Cancel both reread storage. A stale control must not reveal a
+    // newer note or discard the original owner's draft or conflict token.
+    function canUseEditor() {
+      if (busy) return false;
+      const blocked = isCurrentOwner(ownerUid)
+        ? options.guard?.()
+        : "无法确认仍是原登录账号。请切回原账号后再操作。";
+      if (!blocked) return true;
+      setStatus(mode === "edit" ? `${blocked}你的输入仍保留在这里。` : blocked, "wfr-error");
+      return false;
+    }
+
     function adopt(nextRecord) {
       record = nextRecord;
       baseToken = friendNoteRecordToken(nextRecord);
     }
 
-    function saveBlockedText() {
-      return typeof options.guard === "function" ? options.guard() : null;
+    function setSaving(value) {
+      busy = value;
+      syncBeforeUnloadGuard();
+      if (!busy && refreshAfterSave) {
+        // A newer write may land between releasing our lock and receiving
+        // its result. Re-read after this callback finishes updating the UI.
+        refreshAfterSave = false;
+        if (relationshipSync?.ownerUid === ownerUid) queueRelationshipRefresh(relationshipSync, "notes");
+      }
     }
 
     async function attemptSave(draft) {
@@ -761,11 +893,36 @@
       }
     }
 
+    // A third write can supersede the version shown in a conflict. Only
+    // discard the draft for that choice if the saved version is readable.
+    function reloadSavedNote(resolveConflict = false) {
+      if (!canUseEditor()) return;
+      const fresh = loadFriendNotesState(ownerUid);
+      if (!fresh.ok && resolveConflict) {
+        setStatus(friendNoteFailureText(fresh) + "你的输入仍保留在这里。", "wfr-error");
+        return;
+      }
+      if (fresh.ok) adopt(hasOwn(fresh.state.notes, subjectUid) ? fresh.state.notes[subjectUid] : null);
+      renderView(true);
+      if (fresh.ok) setStatus(resolveConflict ? "已载入已保存的版本。" : "");
+      else setStatus(friendNoteFailureText(fresh), "wfr-error");
+    }
+
     function renderView(focusPrimary) {
       mode = "view";
       draftChanged = null;
+      refreshConflict = null;
       syncBeforeUnloadGuard();
       clearFriendNoteNode(content);
+      // The write may have committed before the account changed while the
+      // lock was released. Do not show its private contents to the next owner.
+      if (!isCurrentOwner(ownerUid)) {
+        const reopen = createFriendNoteButton("切回原账号后查看");
+        reopen.addEventListener("click", () => reloadSavedNote());
+        content.append(reopen);
+        if (focusPrimary) focusFriendNoteControl(reopen);
+        return;
+      }
       if (record === null) {
         content.append(
           createElement("p", "还没有为此账号写下备注或标签。", "wfr-muted")
@@ -795,7 +952,7 @@
     // Editing always starts from the version stored right now, not from the one
     // this view happened to render, so an edit does not begin already stale.
     function beginEdit() {
-      if (busy) return;
+      if (!canUseEditor()) return;
       const fresh = loadFriendNotesState(ownerUid);
       if (!fresh.ok) {
         setStatus(friendNoteFailureText(fresh), "wfr-error");
@@ -832,7 +989,6 @@
       textarea.id = `${fieldId}-note`;
       textarea.maxLength = FRIEND_NOTE_MAX_LENGTH;
       textarea.rows = options.compact ? 3 : 5;
-      textarea.placeholder = "例如：去年摄影展认识的阿岚，喜欢拍海边。";
       textarea.value = draft.note;
       const counter = createElement("p", "", "wfr-muted wfr-note-counter");
       const syncCounter = () => {
@@ -942,19 +1098,16 @@
       function showConflict(current) {
         clearFriendNoteNode(conflictSlot);
         const box = createElement("div", null, "wfr-note-conflict");
-        box.append(
-          createElement(
-            "p",
-            "此档案在你编辑期间已被其他标签页修改，你的内容尚未保存，仍保留在下方。",
-            "wfr-error"
-          ),
-          createElement("p", "目前已保存的版本：", "wfr-muted")
-        );
-        if (current === null) {
-          box.append(createElement("p", "（档案已被删除）", "wfr-muted"));
-        } else {
-          appendFriendNoteRecord(box, current);
+        const warning = createElement("p", "此档案在你编辑期间已被其他标签页修改，你的内容尚未保存，仍保留在下方。", "wfr-error");
+        box.append(warning, createElement("p", "目前已保存的版本：", "wfr-muted"));
+        const saved = createElement("div");
+        function displaySaved(value) {
+          clearFriendNoteNode(saved);
+          if (value === null) saved.append(createElement("p", "（档案已被删除）", "wfr-muted"));
+          else appendFriendNoteRecord(saved, value);
         }
+        displaySaved(current);
+        box.append(saved);
         const conflictActions = createElement(
           "div",
           null,
@@ -962,17 +1115,26 @@
         );
         const useSaved = createFriendNoteButton("放弃我的修改，使用已保存的版本");
         const overwrite = createFriendNoteButton("用我的内容覆盖");
-        useSaved.addEventListener("click", () => {
-          if (busy) return;
-          adopt(current);
-          renderView(true);
-          setStatus("已载入已保存的版本。");
-        });
+        let displayedToken = friendNoteRecordToken(current);
+        refreshConflict = (latest) => {
+          const token = friendNoteRecordToken(latest);
+          if (token === displayedToken) return;
+          displayedToken = token;
+          displaySaved(latest);
+          // A changed comparison invalidates the earlier overwrite decision.
+          // Leave the original save token intact until the user reviews it again.
+          if (document.activeElement === overwrite) focusFriendNoteControl(textarea);
+          overwrite.disabled = true;
+          warning.textContent = "档案再次变化，已更新对照内容。请核对后重新点击“保存”。";
+          setStatus("已保留你的输入。请核对最新版本后重新保存。", "wfr-error");
+        };
+        useSaved.addEventListener("click", () => reloadSavedNote(true));
         // An explicit decision made after seeing the other version: the edit is
         // re-based on exactly that version, so a third change is still detected.
         overwrite.addEventListener("click", () => {
-          if (busy) return;
+          if (overwrite.disabled || !conflictSlot.contains(box) || !canUseEditor()) return;
           adopt(current);
+          refreshConflict = null;
           clearFriendNoteNode(conflictSlot);
           void submit();
         });
@@ -983,7 +1145,7 @@
       }
 
       async function submit() {
-        if (busy || !addPendingTag()) return;
+        if (!canUseEditor() || !addPendingTag()) return;
         const draft = { note: String(textarea.value), tags: [...tags] };
         const checked = validateFriendNoteDraft(draft);
         if (!checked.ok) {
@@ -999,18 +1161,11 @@
           );
           return;
         }
-        const blocked = saveBlockedText();
-        if (blocked) {
-          setStatus(`${blocked}你的输入仍保留在这里。`, "wfr-error");
-          return;
-        }
-        busy = true;
-        syncBeforeUnloadGuard();
+        setSaving(true);
         setControlsDisabled(true);
         setStatus("正在保存…");
         const result = await attemptSave(draft);
-        busy = false;
-        syncBeforeUnloadGuard();
+        setSaving(false);
         if (result.ok) {
           adopt(result.record);
           renderView(true);
@@ -1020,6 +1175,7 @@
         }
         setControlsDisabled(false);
         if (result.failureKind === "FRIEND_NOTE_CONFLICT") {
+          if (!canUseEditor()) return;
           setStatus("保存未完成：检测到其他标签页的修改。", "wfr-error");
           showConflict(result.current);
           return;
@@ -1028,22 +1184,6 @@
           `${friendNoteFailureText(result)}你的输入仍保留在这里。`,
           "wfr-error"
         );
-      }
-
-      // The view returned to is the stored version, which may be newer than the
-      // one this edit started from if another view saved in the meantime.
-      function cancel() {
-        if (busy) return;
-        const fresh = loadFriendNotesState(ownerUid);
-        if (fresh.ok) {
-          adopt(
-            hasOwn(fresh.state.notes, subjectUid)
-              ? fresh.state.notes[subjectUid]
-              : null
-          );
-        }
-        renderView(true);
-        setStatus("");
       }
 
       tagInput.addEventListener("keydown", (event) => {
@@ -1069,7 +1209,7 @@
         }
       });
       saveButton.addEventListener("click", () => void submit());
-      cancelButton.addEventListener("click", cancel);
+      cancelButton.addEventListener("click", () => reloadSavedNote());
 
       renderTags();
       content.append(
@@ -1087,7 +1227,7 @@
     }
 
     function renderDeleteConfirm() {
-      if (busy || record === null) return;
+      if (record === null || !canUseEditor()) return;
       mode = "confirm-delete";
       clearFriendNoteNode(content);
       appendFriendNoteRecord(content, record);
@@ -1108,26 +1248,15 @@
         "确认删除",
         "wfr-button wfr-danger"
       );
-      cancelButton.addEventListener("click", () => {
-        if (busy) return;
-        renderView(true);
-        setStatus("");
-      });
+      cancelButton.addEventListener("click", () => reloadSavedNote());
       confirmButton.addEventListener("click", async () => {
-        if (busy) return;
-        const blocked = saveBlockedText();
-        if (blocked) {
-          setStatus(blocked, "wfr-error");
-          return;
-        }
-        busy = true;
-        syncBeforeUnloadGuard();
+        if (!canUseEditor()) return;
+        setSaving(true);
         cancelButton.disabled = true;
         confirmButton.disabled = true;
         setStatus("正在删除…");
         const result = await attemptSave({ note: "", tags: [] });
-        busy = false;
-        syncBeforeUnloadGuard();
+        setSaving(false);
         if (result.ok) {
           adopt(null);
           renderView(true);
@@ -1136,6 +1265,8 @@
           return;
         }
         if (result.failureKind === "FRIEND_NOTE_CONFLICT") {
+          cancelButton.disabled = confirmButton.disabled = false;
+          if (!canUseEditor()) return;
           adopt(result.current);
           renderView(true);
           setStatus(
@@ -1161,11 +1292,13 @@
   }
 
   function loadFriendNoteSubjectView(ownerUid, subjectUid) {
-    const notes = loadFriendNotesState(ownerUid);
+    return { notes: loadFriendNotesState(ownerUid), ...loadFriendNoteHistory(ownerUid, subjectUid) };
+  }
+
+  function loadFriendNoteHistory(ownerUid, subjectUid) {
     const friend = loadState(ownerUid);
     const follower = loadFollowerState(ownerUid);
     return {
-      notes,
       friend,
       follower,
       facts: deriveProfileLocalFacts(
@@ -1217,8 +1350,16 @@
       return;
     }
     const ownerUid = owner.uid;
+    if (deferRelationshipView(ownerUid, () => showFriendNotesManager(view))) return;
     const loaded = loadFriendNotesState(ownerUid);
     const body = showPanel("友人档案", true);
+    let picker;
+    watchRelationshipPanel(body, ownerUid, () => showFriendNotesManager({
+      ...view, focusUid: undefined, lookup: body.querySelector(".wfr-uid-lookup")?.querySelector("input")?.value,
+      tagLookup: picker?.view,
+      scrollTop: body.scrollTop,
+    }));
+    body.classList.add("wfr-directory");
     if (!loaded.ok) {
       appendFriendNotesUnreadable(body, loaded);
       return;
@@ -1252,7 +1393,7 @@
     const openSubjectFromManager = (subjectUid) => {
       if (shown > 0) view.shown = Math.max(FRIEND_NOTES_PAGE_SIZE, shown);
       view.scrollTop = Number(body.scrollTop) || 0;
-      showFriendNoteDetail(ownerUid, subjectUid, view);
+      showFriendNoteDetail(ownerUid, subjectUid, { ...view, tagLookup: picker?.view, focusUid: subjectUid });
     };
 
     const mountUidLookupControl = (triggerActions) => {
@@ -1283,7 +1424,7 @@
         }
         openSubjectFromManager(uid);
       };
-      triggerButton.addEventListener("click", () => {
+      const openLookup = () => {
         if (!box.hidden) return;
         triggerButton.hidden = true;
         box.hidden = false;
@@ -1315,7 +1456,13 @@
         actions.append(openButton, cancelButton);
         box.append(input, errorNode, actions);
         input.focus();
-      });
+      };
+      triggerButton.addEventListener("click", openLookup);
+      if (typeof view.lookup === "string") {
+        openLookup();
+        input.value = view.lookup;
+        delete view.lookup;
+      }
       return box;
     };
 
@@ -1340,7 +1487,7 @@
         createElement("h3", "还没有友人档案"),
         createElement(
           "p",
-          "打开某个人的微博主页（支持 weibo.com/u/数字 UID 及其常见标签页，以及已加载资料区的自定义域名主页），再回到这里点“为当前主页写档案”，或直接点击下方“按 UID 新建/查看档案”写下备注和标签。不需要先更新关系雷达或粉丝快照。"
+          "点击下方“按 UID 新建/查看档案”，或先打开对方的微博主页，再回到这里点“为当前主页写档案”。"
         ),
         createElement(
           "p",
@@ -1352,39 +1499,29 @@
       const uidLookupBox = mountUidLookupControl(emptyActions);
       const settingsButton = createFriendNoteButton("打开浏览体验设置");
       settingsButton.addEventListener("click", () =>
-        showPageSettings("enhancement", () => showFriendNotesManager(view))
+        showPageSettings("enhancement", ownerBackAction(ownerUid, () => showFriendNotesManager(view)))
       );
       emptyActions.append(settingsButton);
       body.append(emptyActions, uidLookupBox);
+      uidLookupBox.querySelector("input")?.focus();
       return;
     }
 
-    const tagCounts = collectFriendNoteTags(entries);
-    if (view.tag !== null && !tagCounts.some(([tag]) => tag === view.tag)) {
-      view.tag = null;
-    }
+    // The picker pins a missing tag so a refresh or Back cannot widen the export.
+    const tagCounts = new Map(collectFriendNoteTags(entries));
 
     const search = createElement("input", null, "wfr-search");
     search.type = "search";
     search.placeholder = "搜索昵称、历史昵称、UID、备注或标签";
     search.setAttribute("aria-label", "搜索友人档案");
     search.value = view.query;
-    body.append(search);
-
-    const filterRow = createElement("label", "标签筛选：", "wfr-row");
+    const filterRow = createElement("div", null, "wfr-search-row");
     const tagSelect = createElement("select", null, "wfr-select");
     tagSelect.setAttribute("aria-label", "按标签筛选");
-    const allOption = createElement("option", "全部标签");
-    allOption.value = "";
-    tagSelect.append(allOption);
-    for (const [tag, count] of tagCounts) {
-      const option = createElement("option", `${tag}（${count}）`);
-      option.value = tag;
-      option.selected = tag === view.tag;
-      tagSelect.append(option);
-    }
-    tagSelect.value = view.tag === null ? "" : view.tag;
-    filterRow.append(tagSelect);
+    filterRow.append(search, tagSelect);
+    picker = createTagPicker(ownerUid, tagSelect, tagSelect, (tag) => `${tag}（${tagCounts.get(tag)}）`);
+    picker.restore(view.tagLookup);
+    picker.set([...tagCounts.keys()], view.tag || "");
     body.append(filterRow);
 
     const managerActions = createElement("div", null, "wfr-actions");
@@ -1393,8 +1530,9 @@
     const exportMdButton = createFriendNoteButton("导出当前档案 Markdown");
     managerActions.append(exportCsvButton, exportMdButton);
     body.append(managerActions, uidLookupBox);
+    uidLookupBox.querySelector("input")?.focus();
 
-    const summary = createElement("p", "", "wfr-muted");
+    const summary = createElement("p", "", "wfr-muted wfr-list-summary");
     summary.setAttribute("role", "status");
     summary.setAttribute("aria-live", "polite");
     const list = createElement("div", null, "wfr-event-list");
@@ -1406,9 +1544,11 @@
     let matching = [];
 
     function buildCard(entry) {
-      const item = createElement("article", null, "wfr-event");
-      item.append(createElement("h3", entry.displayName));
-      item.append(
+      const item = createElement("article", null, "wfr-event wfr-person-row");
+      const head = createElement("div", null, "wfr-person-head");
+      item.append(head);
+      head.append(createElement("h3", entry.displayName));
+      head.append(
         createElement(
           "p",
           entry.facts.currentName === null
@@ -1424,7 +1564,9 @@
           : entry.facts.historicalNames.filter((name) =>
               name.toLowerCase().includes(needle)
             );
-      if (matchedOldNames.length > 0) {
+      if (longNicknameList(matchedOldNames)) {
+        item.append(nicknameDisclosure("本地记录过的昵称", matchedOldNames));
+      } else if (matchedOldNames.length > 0) {
         item.append(
           createElement(
             "p",
@@ -1439,7 +1581,7 @@
           : createElement("p", entry.record.note, "wfr-note-preview")
       );
       if (entry.record.tags.length > 0) {
-        item.append(buildFriendNoteTagList(entry.record.tags));
+        item.append(buildTagPreview(entry.record.tags));
       }
       const actions = createElement("div", null, "wfr-actions");
       const openButton = createFriendNoteButton("查看与编辑");
@@ -1462,6 +1604,7 @@
     }
 
     function renderList(initialLimit = FRIEND_NOTES_PAGE_SIZE) {
+      if (!isCurrentOwner(ownerUid)) return showToolkitHome();
       clearFriendNoteNode(list);
       matching = filterFriendNoteEntries(entries, view.query, view.tag);
       shown = 0;
@@ -1491,14 +1634,13 @@
       const savedView = {
         query: String(search.value || ""),
         tag: tagSelect.value === "" ? null : String(tagSelect.value),
+        tagLookup: picker.view,
         shown: Math.max(FRIEND_NOTES_PAGE_SIZE, shown),
         scrollTop: Number(body.scrollTop) || 0,
       };
       deliverTableExport({
         panelTitle: "已请求浏览器下载友人档案",
         failureTitle: "导出友人档案",
-        successText:
-          "友人档案文件已交给浏览器下载，保存位置及最终文件名由浏览器下载设置决定。",
         formatLabel: isCsv ? "CSV" : "Markdown",
         filename,
         mimeType: isCsv
@@ -1509,7 +1651,7 @@
           : buildFriendNotesMarkdown(ownerUid, matching, exportedAt),
         countLabel: "已导出档案数",
         count: matching.length,
-        onBack: () => showFriendNotesManager(savedView),
+        onBack: ownerBackAction(ownerUid, () => showFriendNotesManager(savedView)),
       });
     }
 
@@ -1532,12 +1674,17 @@
       view.scrollTop = 0;
       renderList();
     });
-    bindLoadMore(moreButton, list, renderMore, "button");
+    bindLoadMore(moreButton, list, ownerBackAction(ownerUid, renderMore), "button");
     renderList(view.shown);
     if (view.scrollTop > 0) body.scrollTop = view.scrollTop;
+    if (view.focusUid) {
+      const index = matching.findIndex((entry) => entry.uid === view.focusUid);
+      if (index >= shown && index < shown + FRIEND_NOTES_PAGE_SIZE) renderMore();
+      (list.children[index]?.querySelector("button") || search).focus();
+    }
   }
 
-  function showFriendNoteDetail(ownerUid, subjectUid, viewState, onBack) {
+  function showFriendNoteDetail(ownerUid, subjectUid, viewState, onBack, fromTimeline = false) {
     const backToCaller =
       typeof onBack === "function"
         ? onBack
@@ -1552,10 +1699,12 @@
       body.append(createElement("p", friendNoteFailureText(friendNoteInvalid("SUBJECT_IS_OWNER")), "wfr-error"));
       return;
     }
+    if (deferRelationshipView(ownerUid, () => showFriendNoteDetail(ownerUid, subjectUid, viewState, onBack, fromTimeline))) return;
     const subject = loadFriendNoteSubjectView(ownerUid, subjectUid);
     const displayName =
       subject.facts.currentName === null ? subjectUid : subject.facts.currentName;
     const body = showPanel(`${displayName} · 友人档案`, ownerBackAction(ownerUid, backToCaller));
+    watchRelationshipPanel(body, ownerUid, () => showFriendNoteDetail(ownerUid, subjectUid, viewState, onBack));
     if (!subject.notes.ok) {
       appendFriendNotesUnreadable(body, subject.notes);
       return;
@@ -1569,8 +1718,10 @@
     linkActions.append(createFriendNoteProfileLink(subjectUid));
     body.append(linkActions);
 
-    body.append(createElement("h3", "我的备注与标签（手写）"));
-    const editor = buildFriendNoteEditor({
+    body.append(createElement("h3", "备注与标签"));
+    const draftKey = ownerUid + "/" + subjectUid;
+    const draft = suspendedPanelDrafts.get(draftKey);
+    const editor = draft?.editor.hasUnsavedChanges() ? draft.editor : buildFriendNoteEditor({
       ownerUid,
       subjectUid,
       record: hasOwn(subject.notes.state.notes, subjectUid)
@@ -1580,38 +1731,43 @@
       onSaved: syncFriendNoteViews,
     });
     if (panelRoot !== null && panelRoot.contains(body)) {
+      suspendedPanelDrafts.delete(draftKey);
       friendNoteDetailView = { ownerUid, subjectUid, editor };
     }
     body.append(editor.root);
+    if (editor === draft?.editor) editor.root.querySelector("textarea")?.focus();
 
     body.append(createElement("h3", "Toolkit 本地观察记录"));
     const rows = friendNoteObservedRows(subject.facts);
-    if (rows.length === 0) {
+    if (!subject.friend.ok || !subject.follower.ok) {
+      appendHistoryWarning(body);
+    } else if (rows.length === 0) {
       body.append(
         createElement(
           "p",
-          "Toolkit 尚未在关系雷达或粉丝快照中记录过此账号，这里只显示 UID。",
+          "还没有此账号的本地记录。",
           "wfr-muted"
         )
       );
     }
-    for (const row of rows) addLine(body, row.label, row.value);
-    if (subject.friend.ok) {
-      const eventCount = eventsForSubject(
-        subject.friend.state.events,
-        subjectUid
-      ).length;
+    for (const row of rows) {
+      if (row.names) body.append(nicknameDisclosure(row.label, row.names));
+      else addLine(body, row.label, row.value);
+    }
+    const eventCount = subject.facts.eventCount;
+    if (eventCount > 0) {
       const timelineActions = createElement("div", null, "wfr-actions");
       const timelineButton = createFriendNoteButton(
         `关系时间线（${eventCount} 条事件）`
       );
       timelineButton.addEventListener("click", () =>
-        showTimeline(ownerUid, subject.friend.state, subjectUid, () =>
-          showFriendNoteDetail(ownerUid, subjectUid, viewState, onBack)
+        showTimeline(ownerUid, subjectUid, () =>
+          showFriendNoteDetail(ownerUid, subjectUid, viewState, onBack, true)
         )
       );
       timelineActions.append(timelineButton);
       body.append(timelineActions);
+      if (fromTimeline) timelineButton.focus();
     }
   }
 
@@ -1676,6 +1832,11 @@
     }, 250);
   }
 
+  function isActiveProfileNoteControl(context, control) {
+    return profileFriendNotesContext === context && context.root?.contains(control) &&
+      resolveProfileRouteTargetUid() === context.targetUid;
+  }
+
   function renderProfileFriendNotes(context) {
     const root = createElement(
       "section",
@@ -1688,7 +1849,7 @@
     const head = createElement("p", null, "wfr-profile-notes-head");
     head.append(
       createElement("strong", "友人档案"),
-      createElement("span", "你手写的内容，仅保存在本浏览器", "wfr-muted")
+      createElement("span", "仅保存在本浏览器", "wfr-muted")
     );
     root.append(head);
 
@@ -1726,18 +1887,34 @@
         ? subject.notes.state.notes[context.targetUid]
         : null,
       compact: true,
-      // The panel is bound to one owner and one target for its whole life. A
-      // save is refused once this tab is no longer showing that target.
-      guard: () =>
-        profileFriendNotesContext === context &&
-        context.root?.contains(context.editor.root) &&
-        resolveProfileRouteTargetUid() === context.targetUid
-          ? null
-          : "当前页面已不是该账号的主页，未保存。",
+      guard: () => isActiveProfileNoteControl(context, context.editor.root)
+        ? null : "当前页面已不是该账号的主页，未保存。",
       onSaved: syncFriendNoteViews,
     });
-    root.append(context.editor.root);
+    const history = createElement("div", null, "wfr-profile-notes-history");
+    root.append(context.editor.root, history);
+    appendProfileFriendNoteHistory(history, context, subject);
+    return root;
+  }
 
+  // Refresh only the local observations. Rebuilding the editor would also
+  // replace a draft, its conflict token or a pending delete confirmation.
+  function refreshProfileFriendNoteHistory(ownerUid) {
+    const context = profileFriendNotesContext;
+    if (!context || context.ownerUid !== ownerUid || !isCurrentOwner(ownerUid) ||
+        resolveProfileRouteTargetUid() !== context.targetUid) return;
+    const history = context.root?.querySelector(".wfr-profile-notes-history");
+    if (!history) return;
+    const focused = history.contains(document.activeElement);
+    clearNode(history);
+    const subject = loadFriendNoteHistory(ownerUid, context.targetUid);
+    appendProfileFriendNoteHistory(history, context, subject);
+    if (focused) (history.querySelector("button") || context.editor?.root.querySelector("button"))?.focus({ preventScroll: true });
+    return subject.facts;
+  }
+
+  function appendProfileFriendNoteHistory(root, context, subject) {
+    if (!subject.friend.ok || !subject.follower.ok) appendHistoryWarning(root);
     // Profile Extras already shows these observed facts when it is enabled, so
     // they are rendered here only when it is not.
     if (!pageCleanupPreferences.showProfileExtras) {
@@ -1756,39 +1933,25 @@
           )
         );
         for (const row of rows) {
-          addProfileLine(observed, row.label, row.value, row.exactTime);
+          if (row.names) observed.append(nicknameDisclosure(row.label, row.names));
+          else addProfileLine(observed, row.label, row.value, row.exactTime);
         }
         root.append(observed);
       }
     }
-    if (subject.friend.ok) {
-      const eventCount = eventsForSubject(
-        subject.friend.state.events,
-        context.targetUid
-      ).length;
-      if (eventCount > 0) {
-        const actions = createElement(
-          "div",
-          null,
-          "wfr-actions wfr-compact-actions"
+    const eventCount = subject.facts.eventCount;
+    if (eventCount > 0) {
+      const actions = createElement("div", null, "wfr-actions wfr-compact-actions");
+      const timelineButton = createFriendNoteButton(`关系时间线（${eventCount} 条事件）`);
+      timelineButton.addEventListener("click", () => {
+        if (!isActiveProfileNoteControl(context, timelineButton)) return;
+        showTimeline(context.ownerUid, context.targetUid, () =>
+          showFriendNoteDetail(context.ownerUid, context.targetUid, null)
         );
-        const timelineButton = createFriendNoteButton(
-          `关系时间线（${eventCount} 条事件）`
-        );
-        timelineButton.addEventListener("click", () =>
-          showTimeline(
-            context.ownerUid,
-            subject.friend.state,
-            context.targetUid,
-            () =>
-              showFriendNoteDetail(context.ownerUid, context.targetUid, null)
-          )
-        );
-        actions.append(timelineButton);
-        root.append(actions);
-      }
+      });
+      actions.append(timelineButton);
+      root.append(actions);
     }
-    return root;
   }
 
   // Shows the panel for exactly the profile this tab is on. It reads local state

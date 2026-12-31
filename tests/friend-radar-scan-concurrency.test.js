@@ -1,7 +1,8 @@
 "use strict";
 
 const {
-  assert, radarKey, followerKey, sessionHomeResponse, createSharedBrowser, openTab, createFakeDocument, findButton,
+  assert, radarKey, followerKey, notesKey, sessionHomeResponse, createSharedBrowser, openTab, createFakeDocument, findButton,
+  mountProfileSkeleton,
 } = require("./friend-notes-fixture");
 
 const OWNER = "1001";
@@ -189,6 +190,16 @@ async function sessionBetweenStages() {
     document.body.textContent.includes("刷新微博"), "stage two cannot borrow stage one's identity");
 }
 
+function seedRadarBaseline(browser) {
+  browser.storage.set(radarKey(OWNER), JSON.stringify({
+    schemaVersion: 1, ownerUid: OWNER, events: [],
+    latestSnapshot: {
+      capturedAt: "2020-01-01T00:00:00.000Z", reportedTotal: 1, visibleCount: 1, unresolvedRelationCount: 0,
+      records: [{ uid: SUBJECT, screenName: "旧记录", following: true, followsMe: false, remark: "" }],
+    },
+  }));
+}
+
 async function automaticSessionCheck() {
   for (const domain of ["friendRadar", "followerSnapshot"]) {
     const browser = createSharedBrowser();
@@ -196,13 +207,7 @@ async function automaticSessionCheck() {
     const method = radar ? "checkAutomaticUpdate" : "checkAutomaticFollowerUpdate";
     const prefix = "weiboToolkit." + domain;
     browser.storage.set(prefix + ".autoInterval.v1." + OWNER, 24);
-    if (radar) browser.storage.set(radarKey(OWNER), JSON.stringify({
-      schemaVersion: 1, ownerUid: OWNER, events: [],
-      latestSnapshot: {
-        capturedAt: "2020-01-01T00:00:00.000Z", reportedTotal: 1, visibleCount: 1, unresolvedRelationCount: 0,
-        records: [{ uid: SUBJECT, screenName: "旧记录", following: true, followsMe: false, remark: "" }],
-      },
-    }));
+    if (radar) seedRadarBaseline(browser);
     let session = "1002";
     let checks = 0;
     let lists = 0;
@@ -388,7 +393,7 @@ async function followerEventEditDuringScan() {
   fan = 2002;
   const second = await p.performFollowerUpdate();
   assert(second.ok && second.newEvents.length === 2, "events to clear");
-  duringRequest = () => p.clearFollowerEvents(OWNER, second.newEvents.map((event) => event.id));
+  duringRequest = () => p.clearFollowerEvents(OWNER, second.newEvents);
   fan = 2003;
   const third = await p.performFollowerUpdate();
   assert(third.ok && p.loadFollowerState(OWNER).state.events.length === 2,
@@ -405,8 +410,16 @@ async function followerEventEditDuringScan() {
   duringRequest = null;
   await p.recordConfirmedFollowerRemoval(OWNER, "2003", Date.now());
   fan = null;
+  const pendingKey = "weiboToolkit.followerRemovalPending.v1." + OWNER;
+  const before = browser.storage.get(key);
+  browser.failRead = (name) => name === pendingKey;
+  const unreadable = await p.performFollowerUpdate();
+  browser.failRead = null;
+  assert(!unreadable.ok && unreadable.failureKind === "STORAGE_ERROR" &&
+    browser.storage.get(key) === before && browser.storage.has(pendingKey),
+    "a failed confirmation read preserves both the snapshot and reconciliation evidence for retry");
   const last = await p.performFollowerUpdate();
-  assert(last.ok && last.newEvents.length === 0 && !browser.storage.has("weiboToolkit.followerRemovalPending.v1." + OWNER),
+  assert(last.ok && last.newEvents.length === 0 && !browser.storage.has(pendingKey),
     "removing the last fan consumes confirmation without an invented disappearance event");
 }
 
@@ -442,13 +455,7 @@ async function automaticProgressIsOwnerScoped() {
     const radar = domain === "friendRadar";
     const p = radar ? "checkAutomaticUpdate" : "checkAutomaticFollowerUpdate";
     browser.storage.set("weiboToolkit." + domain + ".autoInterval.v1." + OWNER, 24);
-    if (radar) browser.storage.set(radarKey(OWNER), JSON.stringify({
-      schemaVersion: 1, ownerUid: OWNER, events: [],
-      latestSnapshot: {
-        capturedAt: "2020-01-01T00:00:00.000Z", reportedTotal: 1, visibleCount: 1, unresolvedRelationCount: 0,
-        records: [{ uid: SUBJECT, screenName: "旧记录", following: true, followsMe: false, remark: "" }],
-      },
-    }));
+    if (radar) seedRadarBaseline(browser);
     let finish;
     const tab = openScanTab(browser, ["installToolkitLauncher", "showToolkitHome", p], {
       ownerUid: OWNER, context: {
@@ -470,7 +477,241 @@ async function automaticProgressIsOwnerScoped() {
     assert(blocked && !/自动更新中|正在自动更新|自动更新正在进行/.test(during) &&
       !document.body.textContent.includes("自动更新失败") && !findButton(document.body, "一键全部更新").disabled,
       domain + ": the next account cannot inherit progress or outcomes on Home or the launcher");
+    tab.ownerUid = OWNER;
+    tab.product.showToolkitHome();
+    assert(document.body.textContent.includes("自动更新失败"),
+      domain + ": the owner sees a failed automatic attempt even before the first follower snapshot");
   }
+}
+
+async function recheckDuringAutomaticUpdates() {
+  const browser = createSharedBrowser();
+  seedRadarBaseline(browser);
+  for (const domain of ["friendRadar", "followerSnapshot"]) {
+    browser.storage.set("weiboToolkit." + domain + ".autoInterval.v1." + OWNER, 24);
+  }
+  const { document, MutationObserver } = createFakeDocument();
+  let finishRadar;
+  let nextTimer;
+  const { product } = openScanTab(browser, ["installRelationshipSync", "checkAutomaticUpdatesSequentially"], {
+    ownerUid: OWNER, context: {
+      document, MutationObserver, AbortController, window: { addEventListener() {} },
+      setTimeout(fn) { nextTimer = fn; return fn; }, clearTimeout() {},
+      fetch(href) {
+        if (!String(href).includes("relate=fans")) return new Promise((resolve) => { finishRadar = resolve; });
+        return { ...pageResponse(""), text: async () => JSON.stringify({
+          ok: 1, users: [], previous_cursor: 0, next_cursor: 0, total_number: 0,
+        }) };
+      },
+    },
+  });
+  product.installRelationshipSync();
+  const run = product.checkAutomaticUpdatesSequentially();
+  await new Promise(setImmediate);
+  // Without a manager listener, a foreground tab rechecks storage on resume.
+  // Trigger only that callback, while the first scan still owns the task lock.
+  nextTimer = null;
+  await document.dispatch("visibilitychange");
+  assert(finishRadar && nextTimer, "the visibility recheck overlaps a pending radar request");
+  const recheck = nextTimer();
+  finishRadar(pageResponse("新记录"));
+  const result = await run;
+  await recheck;
+  assert(result.friendRadar.ok && result.followerSnapshot.baselineCreated && browser.storage.has(followerKey(OWNER)),
+    "a passive recheck cannot preempt the scheduled follower scan after radar succeeds");
+}
+
+function openSyncedTab(names, context = {}) {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const listeners = new Map();
+  const timers = new Set();
+  const tab = openTab(browser, ["installRelationshipSync", ...names], { ownerUid: OWNER, context: {
+    document, MutationObserver, window: { addEventListener() {} },
+    setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+    GM_addValueChangeListener(key, fn) { listeners.set(key, fn); return key; },
+    GM_removeValueChangeListener(key) { listeners.delete(key); },
+    ...context,
+  } });
+  tab.product.installRelationshipSync();
+  return {
+    browser, tab, root: document.body, document,
+    remote(key) { listeners.get(key)?.(key, null, "ignore this payload", true); },
+    async flush() {
+      for (const fn of [...timers]) { timers.delete(fn); await fn(); }
+    },
+  };
+}
+
+async function notificationsDuringNavigationAndRemoval() {
+  const { browser, tab, root, remote, flush } = openSyncedTab([
+    "installToolkitLauncher", "showToolkitHome", "showFollowerHygiene", "relationshipRestoreLockName",
+    "lockRemoval: (busy) => { followerRemovalInFlight = busy; setPanelExitLocked(busy); }",
+  ]);
+  const p = tab.product;
+  p.installToolkitLauncher();
+  p.showToolkitHome();
+  await new Promise(setImmediate);
+  let release;
+  const reading = browser.lockManager.request(p.relationshipRestoreLockName(OWNER), { mode: "exclusive" },
+    () => new Promise((resolve) => { release = resolve; }));
+  await root.querySelector(".wfr-find-people").click();
+  browser.storage.set(radarKey(OWNER), JSON.stringify({ schemaVersion: 1, ownerUid: OWNER, latestSnapshot: null,
+    events: [{ id: "new", subjectUid: SUBJECT, displayName: "新事件", type: "FOLLOW_ME_GAINED",
+      detectedAt: "2026-01-01T00:00:00Z", read: false, previous: { followsMe: false }, current: { followsMe: true } }],
+  }));
+  remote(radarKey(OWNER));
+  release();
+  await reading;
+  await new Promise(setImmediate);
+  assert(root.querySelector(".wfr-person-pick") && root.querySelector(".wfr-launcher-badge").textContent === "1",
+    "a remote write during navigation away from Home still updates the unread badge");
+
+  p.showFollowerHygiene();
+  await new Promise(setImmediate);
+  const body = root.querySelector(".wfr-body");
+  p.lockRemoval(true);
+  remote(notesKey(OWNER));
+  await flush();
+  assert(!root.querySelector(".wfr-sync-notice"), "the notice cannot interrupt a removal");
+  p.lockRemoval(false);
+  await flush();
+  assert(root.contains(body) && root.querySelectorAll(".wfr-sync-notice").length === 1,
+    "the locked view offers a refresh after removal without replacing its contents");
+}
+
+async function settingsDuringAutomaticFailure() {
+  let fail;
+  const { browser, tab, root, remote, flush } = openSyncedTab([
+    "checkAutomaticFollowerUpdate", "showAutoUpdateSettings",
+  ], { AbortController, fetch: (url) => url === "https://weibo.com/" ? sessionHomeResponse(OWNER) :
+    new Promise((_, reject) => { fail = reject; }) });
+  const key = "weiboToolkit.followerSnapshot.autoInterval.v1." + OWNER;
+  browser.storage.set(key, 24);
+  const scan = tab.product.checkAutomaticFollowerUpdate();
+  await new Promise(setImmediate);
+  tab.product.showAutoUpdateSettings();
+  await new Promise(setImmediate);
+  fail(new Error("offline"));
+  await scan;
+  await findButton(root, "刷新视图").click();
+  assert(root.textContent.includes("失败（网络请求失败）"), "settings can show the local automatic failure");
+  browser.storage.set(key, 72);
+  remote(key);
+  await flush();
+  await findButton(root, "刷新视图").click();
+  assert(root.querySelectorAll("select")[1].value === "72", "settings can reload another tab's interval");
+  const attempt = "weiboToolkit.followerSnapshot.autoAttempt.v1." + OWNER;
+  browser.storage.set(attempt, new Date(Date.parse(browser.storage.get(attempt)) + 86400000).toISOString());
+  remote(attempt);
+  await flush();
+  await findButton(root, "刷新视图").click();
+  assert(root.textContent.includes("尚无对应结果记录") && !root.textContent.includes("失败（网络请求失败）"),
+    "a newer attempt without a stored outcome must not keep the previous result in settings");
+}
+
+async function activeProfileVisitsAcrossTabs() {
+  const { browser, tab, document, remote, flush } = openSyncedTab([
+    "openProfile: () => { pageCleanupPreferences = { showProfileExtras: true }; ensureProfileExtras(); }",
+  ]);
+  mountProfileSkeleton(document);
+  tab.location.pathname = "/u/" + SUBJECT;
+  tab.product.openProfile();
+  await new Promise(setImmediate);
+  const key = "weiboToolkit.profileVisits.v1." + OWNER;
+  const extras = () => document.getElementById("wfr-profile-extras");
+  const restored = { count: 7, lastVisitedAt: "2026-01-01T00:00:00Z" };
+  browser.storage.set(key, { ...browser.storage.get(key), "3003": restored });
+  browser.failRead = (name) => name === key;
+  remote(key);
+  await flush();
+  browser.failRead = null;
+  assert(extras()?.textContent.includes("1 次"), "a transient read failure is not evidence of a deletion");
+  remote(key);
+  await flush();
+  assert(extras().textContent.includes("1 次") && !extras().textContent.includes("上次访问"),
+    "a visit elsewhere cannot make this tab's own visit the previous one");
+  browser.storage.set(key, { [SUBJECT]: restored });
+  remote(key);
+  await flush();
+  assert(extras().textContent.includes("7 次"), "remote restore refreshes the active profile");
+  browser.storage.delete(key);
+  remote(key);
+  await flush();
+  assert(!extras() && browser.writes.length === 1, "a removed visit stays absent without a new route");
+}
+
+async function backgroundScanRefreshesDirectory() {
+  const browser = createSharedBrowser();
+  seedRadarBaseline(browser);
+  const { document, MutationObserver } = createFakeDocument();
+  const root = document.body;
+  let finishRadar;
+  let requests = 0;
+  const { product } = openScanTab(browser, ["updateAllNow"], { ownerUid: OWNER, context: {
+    document, MutationObserver, AbortController,
+    fetch(href) {
+      requests++;
+      if (String(href).includes("relate=fans")) throw new Error("simulated follower failure");
+      return new Promise((resolve) => { finishRadar = resolve; });
+    },
+  } });
+  const run = product.updateAllNow();
+  await new Promise(setImmediate);
+  await findButton(root, "← 返回").click();
+  await root.querySelector(".wfr-find-people").click();
+  const search = root.querySelector(".wfr-search");
+  search.value = "新记录";
+  await search.dispatch("input");
+  assert(!root.querySelector(".wfr-person-pick"), "the pending rename is not yet searchable");
+  finishRadar(pageResponse("新记录"));
+  await run;
+  assert(root.contains(search) && !root.querySelector(".wfr-person-pick") && root.querySelector(".wfr-sync-notice"),
+    "a committed first step offers a refresh without replacing the active directory after step two fails");
+  await findButton(root, "刷新视图").click();
+  assert(root.querySelector(".wfr-search").value === "新记录" &&
+    root.querySelector(".wfr-person-pick")?.textContent.includes("新记录") && requests === 2,
+    "refresh preserves the search and finds the committed rename without another scan");
+}
+
+async function progressBackDuringRead(operation) {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  let requests = 0;
+  const { product } = openScanTab(browser, [operation, "installRelationshipSync", "relationshipRestoreLockName"], {
+    ownerUid: OWNER, context: {
+      document, MutationObserver, AbortController, window: { addEventListener() {} },
+      setTimeout: () => 1, clearTimeout() {},
+      async fetch(href) {
+        requests++;
+        await pending;
+        if (!String(href).includes("relate=fans")) return pageResponse("扫描昵称");
+        return { ...pageResponse(""), text: async () => JSON.stringify({
+          ok: 1, users: [], previous_cursor: 0, next_cursor: 0, total_number: 0,
+        }) };
+      },
+    },
+  });
+  product.installRelationshipSync();
+  const run = product[operation]();
+  // Another tab is reading a view. Back is queued before the delayed waiting
+  // dialog appears, so the still-mounted progress panel can finish first.
+  let release;
+  const reading = browser.lockManager.request(product.relationshipRestoreLockName(OWNER), { mode: "exclusive" },
+    () => new Promise((resolve) => { release = resolve; }));
+  await new Promise(setImmediate);
+  assert(release && requests === 1, operation + ": both the scan and the independent read have started");
+  await findButton(document.body, "← 返回").click();
+  finish();
+  await new Promise(setImmediate);
+  release();
+  await Promise.all([reading, run]);
+  await new Promise(setImmediate);
+  assert(document.body.querySelector(".wfr-home") && document.body.textContent.includes("查看结果") &&
+    requests === (operation === "updateAllNow" ? 2 : 1),
+    operation + ": completion respects a pending Back and leaves the result available on Home");
 }
 
 async function manualScanCompletionRefreshesHome() {
@@ -514,6 +755,8 @@ async function manualScanCompletionRefreshesHome() {
       if (outcome === "other-view") tab.product.showFriendNotesManager();
       else tab.product.showToolkitHome();
       const oldRoot = document.body.querySelector(".wfr-overlay");
+      const project = oldRoot.querySelectorAll(".wfr-project-link")[1];
+      if (project) project.focus();
       const otherLabel = module === "radar" ? "更新粉丝快照" : "立即更新";
       if (outcome !== "other-view") assert(findButton(oldRoot, otherLabel).disabled, "the other scan is blocked while the manual scan runs");
       if (outcome === "success") {
@@ -532,6 +775,8 @@ async function manualScanCompletionRefreshesHome() {
         assert(document.body.contains(oldRoot) && oldRoot.textContent.includes("还没有友人档案"),
           "manual completion must not replace a different panel");
       } else {
+        assert(project && project.href === document.activeElement?.href && oldRoot.contains(document.activeElement),
+          "a background refresh keeps focus on the same project link");
         assert(!findButton(document.body, "立即更新").disabled && !findButton(document.body, "更新粉丝快照").disabled,
           `${module} ${outcome}: completion re-enables both Home update buttons`);
       }
@@ -640,6 +885,128 @@ async function totalNumberDriftAndCeiling() {
   }
 }
 
+async function filteredBatchNavigation() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const { product } = openTab(browser, ["showUpdateChanges", "updateChanges", "showToolkitHome"], {
+    ownerUid: OWNER, context: { document, MutationObserver },
+  });
+  const root = document.body;
+  const observedAt = "2026-09-02T08:00:00.000Z";
+  const events = Array.from({ length: 25 }, (_, index) => ({
+    id: String(index), uid: String(3000 + index), observedAt, displayName: "同名", type: "VISIBLE_FOLLOWER_ADDED",
+  }));
+  const changes = product.updateChanges(null, { ok: true, ownerUid: OWNER, newEvents: events });
+  const notes = Object.fromEntries(events.slice(0, 22).map(({ uid }) => [
+    uid, { note: "同好", tags: ["摄影"], createdAt: observedAt, updatedAt: observedAt },
+  ]));
+  browser.storage.set(notesKey(OWNER), JSON.stringify({ schemaVersion: 1, ownerUid: OWNER, notes }));
+  browser.storage.set(radarKey(OWNER), JSON.stringify({ schemaVersion: 1, ownerUid: OWNER, events: [],
+    latestSnapshot: { capturedAt: observedAt, reportedTotal: 2, visibleCount: 2, unresolvedRelationCount: 0,
+      records: ["3000", "6000"].map((uid) => ({ uid, screenName: "同名", following: true,
+        followsMe: false, remark: "微博书友组" })) },
+  }));
+  product.showUpdateChanges(changes, product.showToolkitHome);
+  const search = root.querySelector(".wfr-search");
+  search.value = "微博书友组";
+  await search.dispatch("input");
+  assert(root.querySelectorAll(".wfr-person-pick").length === 1 &&
+    root.querySelector(".wfr-person-pick").textContent.includes("微博备注") &&
+    root.querySelector(".wfr-change-detail").textContent.includes("UID 3000"),
+    "Weibo remarks can match an existing batch member, without adding outside accounts");
+  search.value = "";
+  await search.dispatch("input");
+  const only = root.querySelector("label").querySelector("input");
+  only.checked = true;
+  await only.dispatch("change");
+  const buttons = () => root.querySelectorAll(".wfr-person-pick");
+  await buttons()[0].dispatch("keydown", { key: "ArrowDown" });
+  assert(document.activeElement === buttons()[1] && buttons()[1].getAttribute("aria-pressed") === "true",
+    "arrow navigation focuses and selects the neighboring account");
+  await buttons()[1].dispatch("keydown", { key: "ArrowRight" });
+  assert(document.activeElement === findButton(root, "友人档案"), "the selected detail is keyboard reachable");
+  await root.querySelector(".wfr-change-detail").dispatch("keydown", { key: "ArrowLeft" });
+  assert(document.activeElement === buttons()[1], "left returns to the selected account");
+  await findButton(root, "加载更多（还有 2 个账号）").click();
+  assert(buttons().length === 22 && document.activeElement === buttons()[20],
+    "batch paging counts people, not notes, tags or observations");
+  const label = buttons()[21].getAttribute("aria-label");
+  assert(buttons()[21].textContent.includes("UID 3000"), "a duplicate name is identifiable without hovering or opening the account");
+  await buttons()[21].click();
+  await findButton(root, "友人档案").click();
+  await findButton(root, "← 返回").click();
+  assert(label.includes("UID ") && buttons()[21].getAttribute("aria-label") === label &&
+    buttons()[21].getAttribute("aria-pressed") === "true" && buttons().length === 22,
+    "same-named accounts keep their identity, filtered page and selection");
+  root.querySelector(".wfr-change-roster").scrollTop = 1250;
+  await findButton(root, "友人档案").click();
+  delete notes["3000"];
+  browser.storage.set(notesKey(OWNER), JSON.stringify({ schemaVersion: 1, ownerUid: OWNER, notes }));
+  await findButton(root, "← 返回").click();
+  assert(buttons()[0].getAttribute("aria-pressed") === "true" &&
+    !root.querySelector(".wfr-change-roster").scrollTop && document.activeElement === root.querySelector(".wfr-search"),
+    "when the selected account drops out of the filter, its old scroll position is discarded");
+  await findButton(root, "完整时间线").click();
+  browser.storage.set(notesKey(OWNER), "corrupt");
+  await findButton(root, "← 返回").click();
+  const disabled = root.querySelector("label").querySelector("input");
+  assert(disabled.disabled && !disabled.checked && buttons().length > 0 && root.textContent.includes("无法读取"),
+    "losing note access cannot trap the batch behind a disabled notes filter");
+  assert(!browser.fetchCalls && !browser.writes.length, "batch inspection is read-only");
+}
+
+async function eventIdentityAfterRestore() {
+  const browser = createSharedBrowser();
+  const { document, MutationObserver } = createFakeDocument();
+  const { product } = openTab(browser, ["viewFollowerEvents", "viewEvents", "showTimeline", "showToolkitHome"], {
+    ownerUid: OWNER, context: { document, MutationObserver },
+  });
+  const root = document.body;
+  const observedAt = "2026-09-02T08:00:07.000Z";
+  const base = { schemaVersion: 1, ownerUid: OWNER, latestSnapshot: null };
+  const original = { id: "a", uid: SUBJECT, displayName: "秋", type: "VISIBLE_FOLLOWER_ADDED", observedAt };
+  const restored = { ...original, uid: "3001", displayName: "冬" };
+  const other = { ...original, id: "b", observedAt: "2026-09-02T08:00:14.000Z" };
+  const replace = (key, events) => browser.storage.set(key(OWNER), JSON.stringify({ ...base, events }));
+  replace(followerKey, [original, other]);
+  product.viewFollowerEvents();
+  const [first, second] = root.querySelectorAll("article");
+  replace(followerKey, [restored, other]);
+  await findButton(second, "清除这条").click();
+  assert(!browser.writes.length, "a restored event with a reused ID is never cleared by a stale card");
+  await findButton(first, "清除这条").click();
+  const remaining = root.querySelector("article");
+  assert(remaining.textContent.includes("冬") && remaining.textContent.includes("3001") &&
+    remaining.querySelector("time").dateTime === observedAt && remaining.textContent.includes(":07"),
+    "the surviving card shows the restored identity and its precise observation time");
+  const radar = { id: "a", subjectUid: SUBJECT, displayName: "秋", type: "FOLLOW_ME_GAINED", detectedAt: observedAt,
+    previous: { followsMe: false }, current: { followsMe: true }, read: false };
+  replace(radarKey, [radar]);
+  product.viewEvents();
+  replace(radarKey, [{ ...radar, subjectUid: "3001" }]);
+  await findButton(root.querySelector("article"), "标为已读").click();
+  assert(!JSON.parse(browser.storage.get(radarKey(OWNER))).events[0].read,
+    "mark-read also checks the event that was displayed");
+  replace(followerKey, Array.from({ length: 22 }, (_, i) => ({ ...original, id: String(i) })));
+  product.showTimeline(OWNER, SUBJECT, product.showToolkitHome);
+  await findButton(root, "加载更多（还有 2 条）").click();
+  await findButton(root, "写档案").click();
+  await findButton(root, "← 返回").click();
+  assert(root.querySelectorAll(".wfr-history-entry").length === 22 && document.activeElement === findButton(root, "写档案"),
+    "a round trip to notes keeps expanded history and restores keyboard focus");
+  const radarRows = Array.from({ length: 20 }, (_, i) => ({
+    ...radar, id: String(100 + i), subjectUid: String(3000 + i),
+  }));
+  replace(radarKey, radarRows);
+  product.viewEvents();
+  await root.querySelectorAll("article")[19].querySelector(".wfr-timeline-action").click();
+  replace(radarKey, [...radarRows, { ...radar, detectedAt: "2026-10-01T00:00:00Z" }]);
+  await findButton(root, "← 返回").click();
+  const moved = root.querySelectorAll("article")[20];
+  assert(moved?.textContent.includes("UID 3000") && document.activeElement === moved.querySelector(".wfr-timeline-action"),
+    "a concurrent insert moving someone onto the next page does not send keyboard focus to a different account");
+}
+
 async function manualAllUpdateTests() {
   const mkFollowerPage = (users, prevCursor, nextCursor, nextPage, flags = {}) => ({
     ok: true,
@@ -693,7 +1060,7 @@ async function manualAllUpdateTests() {
         requests === before.requests && browser.writes.length === before.writes,
         "replaying the latest outcome after closing Home uses only this tab's saved result");
     };
-    const changes = async (count) => {
+    const changes = async (count, people = count) => {
       const before = { requests, writes: browser.writes.length };
       const panel = document.body.querySelector(".wfr-body");
       const open = findButton(panel, `查看本次变化（${count} 条）`);
@@ -703,9 +1070,10 @@ async function manualAllUpdateTests() {
       assert(details.length > 0 && details.every((node) => !node.open) &&
         details.some((node) => node.textContent.includes("请求数")), "scan statistics start collapsed");
       await open.click();
+      const rows = document.body.querySelectorAll(".wfr-change-person");
       assert(document.getElementById("wfr-panel-title").textContent === "本次更新变化" &&
-        document.body.querySelectorAll("li").length === count, "the batch view shows the expected number of rows");
-      assert(document.body.querySelectorAll("li").every((row) => row.querySelector("a")?.textContent.trim()),
+        rows.length === people, "the batch view shows the expected number of people");
+      assert(rows.every((row) => row.querySelector("a")?.getAttribute("aria-label").includes("UID ")),
         "every account has an accessible profile link even when the API omits its nickname");
       const text = document.body.textContent;
       await findButton(document.body, "← 返回").click();
@@ -764,6 +1132,42 @@ async function manualAllUpdateTests() {
     tab.ownerUid = OWNER;
     await replay("一键全部更新部分完成");
     assert((await changes(1)).includes("部分完成昵称"), "a second account's update preserves the first account's batch");
+    failFollowers = false;
+    flags = { has_filtered_fans: false, use_sink_stragety: false };
+    await tab.product.updateFollowersNow();
+    name = "跨来源新昵称";
+    fan = Number(SUBJECT);
+    await tab.product.updateAllNow();
+    tab.product.showToolkitHome();
+    const before = { requests, writes: browser.writes.length };
+    assert(document.body.textContent.includes("2 人 · 3 条记录"), "home counts unique UIDs separately from observations");
+    await findButton(document.body, "查看本次变化（3 条）").click();
+    const people = document.body.querySelectorAll(".wfr-change-person");
+    assert(people.length === 2, "the same account is listed once across both stages");
+    const search = document.body.querySelector(".wfr-search");
+    search.value = "部分完成昵称";
+    await search.dispatch("input");
+    assert(document.body.querySelectorAll(".wfr-change-person").length === 1 &&
+      document.body.querySelectorAll(".wfr-history-entry").length === 2 &&
+      !document.body.textContent.includes("最早昵称"), "searching a prior name shows only that person's current batch");
+    await findButton(document.body, "完整时间线").click();
+    assert(document.body.textContent.includes("最早昵称"), "older events are available only in the full history");
+    await findButton(document.body, "← 返回").click();
+    assert(document.body.querySelector(".wfr-search").value === "部分完成昵称" &&
+      requests === before.requests && browser.writes.length === before.writes, "the batch resumes locally after drill-down");
+    tab.ownerUid = "9999";
+    await findButton(document.body, "完整时间线").click();
+    assert(!document.body.textContent.includes(name), "switching owners blocks the batch drill-down");
+    tab.ownerUid = OWNER;
+    name = "最终昵称";
+    fan = 3005;
+    await tab.product.updateAllNow();
+    await findButton(document.body, "查看本次变化（3 条）").click();
+    const renamed = document.body.querySelectorAll(".wfr-change-person").find((row) =>
+      row.querySelector("a").href.endsWith("/" + SUBJECT)
+    );
+    assert(renamed.querySelector("strong").textContent === name,
+      "a disappearance reports the previous name and cannot override a newly observed rename");
   }
 
   // 1) Sequential happy path from Home + reopening progress during Stage 1/2.
@@ -771,6 +1175,7 @@ async function manualAllUpdateTests() {
     const browser = createSharedBrowser();
     const { document, MutationObserver } = createFakeDocument();
     const callOrder = [];
+    let clock = 0;
     let resolveStage1;
     let resolveStage2Page1;
     let stage1StartedResolve;
@@ -787,12 +1192,14 @@ async function manualAllUpdateTests() {
       "updateAllNow",
       "takeUnseenAllResult",
       "showFriendNotesManager",
+      "installToolkitLauncher",
     ], {
       ownerUid: OWNER,
       context: {
         document,
         MutationObserver,
         AbortController,
+        performance: { now: () => clock },
         setTimeout: (cb, ms) => setTimeout(cb, ms === 500 || ms === 750 ? 0 : ms),
         fetch: (url, options) => {
           const isFollower = String(url).includes("relate=fans");
@@ -835,6 +1242,7 @@ async function manualAllUpdateTests() {
       },
     });
 
+    tab.product.installToolkitLauncher();
     tab.product.showToolkitHome();
     assert(
       !findButton(document.body, "一键全部更新").disabled &&
@@ -852,9 +1260,22 @@ async function manualAllUpdateTests() {
       "all-update starts with Friend Radar stage before any follower request"
     );
 
-    // Return to Home while Stage 1 runs: single updates disabled, no false auto-update text.
-    tab.product.closePanel();
-    tab.product.showToolkitHome();
+    // Backgrounding a manual scan preserves its clock, request and cancel control.
+    await findButton(document.body, "后台运行").click();
+    clock = 71000;
+    const launcher = document.body.querySelector(".wfr-toolkit-launcher");
+    assert(!document.body.querySelector(".wfr-overlay") && launcher.textContent.includes("关注"),
+      "the launcher identifies the active stage after the panel is closed");
+    await launcher.click();
+    assert(document.body.textContent.includes("01:11") && callOrder.length === 1,
+      "the launcher reopens the same task with elapsed time, without a second request");
+    tab.ownerUid = "9999";
+    await findButton(document.body, "取消").click();
+    assert(!document.body.querySelector(".wfr-scan") && !launcher.textContent.includes("查看进度"),
+      "a stale cancel control cannot leak progress to the next account");
+    tab.ownerUid = OWNER;
+    await launcher.click();
+    await findButton(document.body, "← 返回").click();
     assert(
       findButton(document.body, "查看进度") !== null &&
         findButton(document.body, "立即更新").disabled &&
@@ -874,6 +1295,7 @@ async function manualAllUpdateTests() {
     assert(
       callOrder[1] === "followers:1" &&
         browser.storage.has(radarKey(OWNER)) &&
+        launcher.textContent.includes("粉丝") &&
         document.body.textContent.includes("第 2 / 2 步") &&
         document.body.textContent.includes("第 1 步已完成"),
       "Stage 2 starts only after Stage 1 saves and transitions progress to step 2"
@@ -888,6 +1310,7 @@ async function manualAllUpdateTests() {
     }
     assert(
       document.body.textContent.includes("一键全部更新完成") &&
+        launcher.textContent.includes("Weibo Toolkit") &&
         document.body.textContent.includes("1. 关系雷达") &&
         document.body.textContent.includes("2. 粉丝快照") &&
         findButton(document.body, "查看事件") !== null &&
@@ -1080,7 +1503,17 @@ async function manualAllUpdateTests() {
   await followerEventEditDuringScan();
   await manualAndAutomaticShareLock();
   await automaticProgressIsOwnerScoped();
+  await recheckDuringAutomaticUpdates();
+  await notificationsDuringNavigationAndRemoval();
+  await settingsDuringAutomaticFailure();
+  await activeProfileVisitsAcrossTabs();
+  await backgroundScanRefreshesDirectory();
+  for (const operation of ["updateNow", "updateFollowersNow", "updateAllNow"]) {
+    await progressBackDuringRead(operation);
+  }
   await manualScanCompletionRefreshesHome();
+  await filteredBatchNavigation();
+  await eventIdentityAfterRestore();
   await manualAllUpdateTests();
   await totalNumberDriftAndCeiling();
   const browser = createSharedBrowser();

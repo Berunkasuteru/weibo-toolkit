@@ -13,6 +13,8 @@ const NAMES = [
   "loadFriendNotesState",
   "validateFriendNoteDraft",
   "friendNoteRecordToken",
+  "buildProfileLocalFactsIndex",
+  "deriveProfileLocalFacts",
   "deriveFriendNoteEntries",
   "filterFriendNoteEntries",
   "collectFriendNoteTags",
@@ -219,6 +221,36 @@ async function ownerIsolationAndIdentity() {
     "deleting a note must not touch relationship events"
   );
   assert(browser.fetchCalls === 0, "notes never use the network");
+}
+
+function crossSourceNameObservations() {
+  const { product } = openTab(createSharedBrowser(), NAMES, { ownerUid: OWNER });
+  const rename = {
+    subjectUid: LAN, type: "SCREEN_NAME_CHANGED", detectedAt: T2, displayName: "阿岚",
+    previous: { screenName: "海边的岚" }, current: { screenName: "阿岚" },
+  };
+  const disappeared = {
+    uid: LAN, type: "VISIBLE_FOLLOWER_DISAPPEARED", observedAt: T3, displayName: "海边的岚",
+  };
+  const radar = { latestSnapshot: null, events: [rename] };
+  const followers = { latestSnapshot: null, events: [disappeared] };
+  for (const fans of [
+    { latestSnapshot: { capturedAt: T1, records: [{ uid: LAN, screenName: "海边的岚" }] }, events: [] },
+    followers,
+  ]) {
+    const index = product.buildProfileLocalFactsIndex(radar, fans);
+    const facts = product.deriveProfileLocalFacts(LAN, radar, fans);
+    assert(
+      facts.currentName === "阿岚" && facts.currentNameObservedAt === T2 &&
+        JSON.stringify(index.get(LAN)) === JSON.stringify(facts) &&
+        index.matchingName(LAN, "海边") === "海边的岚",
+      "a stale snapshot or a later disappearance must not undo an observed rename"
+    );
+  }
+  const missing = product.deriveProfileLocalFacts(LAN, null, followers);
+  assert(missing.currentName === "海边的岚" && missing.currentNameObservedAt === null &&
+    missing.earliestLocalRecord === T3 && missing.eventCount === 1,
+    "a disappearance supplies the only known name without inventing a sighting on the day of its absence");
 }
 
 async function validation() {
@@ -450,6 +482,7 @@ async function failureModes() {
 
 (async () => {
   await ownerIsolationAndIdentity();
+  crossSourceNameObservations();
   await validation();
   await concurrentSaves();
   await failureModes();

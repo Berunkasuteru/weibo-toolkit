@@ -210,6 +210,7 @@ function restoreView(browser, context = {}) {
   const tab = openTab(browser, [
     ...NAMES, "restoreBackup", "closePanel", "anyRelationshipTaskBusy", "shouldProtectPageUnload",
     "restoreBlockedByRunningOperation", "flushUsageState", "recordQualifiedUsagePost",
+    "installRelationshipSync", "syncRelationshipOwner", "relationshipRestoreLockName", "relationshipTaskLockName",
     "startMeter: () => { usageEnabledPreference = true; return startUsageTracking(true); }",
     "useFile: (picker) => { selectBackupFile = picker; }",
     "init: () => { pageCleanupPreferences = loadPageCleanupPreferences(); }",
@@ -226,22 +227,283 @@ function restoreView(browser, context = {}) {
   return { tab, p: tab.product, root: document.body };
 }
 
+async function previewNoteDifferences() {
+  const browser = createSharedBrowser();
+  const current = notesState([
+    ["3001", "将移除"], ["3002", "原备注", ["保留标签"]], ["3003", "保留备注", ["甲", "乙"]],
+    ["3004", "时间不同"], ["3005", "完全相同的备注"], ["3006", "将清空", ["旧标签"]],
+  ]);
+  const backup = notesState([
+    ["3002", "<b>新备注</b>", ["保留标签"]], ["3003", "保留备注", ["乙", "甲"]],
+    ["3004", "时间不同"], ["3005", "完全相同的备注"], ["3006", "", ["新标签"]], ["3007", "新增备注"],
+  ]);
+  backup.notes["3004"].updatedAt = "2026-09-02T08:00:00.000Z";
+  setCurrent(browser, R_CURRENT, F_CURRENT, JSON.stringify(current));
+  const { p, root, tab } = restoreView(browser);
+  const preview = async (file) => {
+    p.useFile(async () => ({ text: async () => file }));
+    await p.restoreBackup();
+    return root.querySelector(".wfr-restore-notes");
+  };
+  const section = await preview(v4File({ friendNotes: backup }));
+  assert(section && ["新增 1", "修改 3", "移除 1", "完全相同 1", "仅时间变化 1"].every(
+    (label) => section.textContent.includes(label)
+  ), "equal totals still distinguish additions, removals, content edits and timestamps by UID");
+  const details = section.querySelector("details");
+  assert(!details.open && !root.textContent.includes("原备注") && !root.textContent.includes("新增备注"),
+    "private content is absent from a collapsed preview");
+  browser.storage.set(notesKey(OWNER), N_NEWER);
+  details.open = true;
+  await details.dispatch("toggle");
+  const rows = details.querySelectorAll("article");
+  const row = (uid) => rows.find((node) => node.querySelector(".wfr-restore-uid").textContent.includes(uid));
+  assert(rows.length === 6 && !row("3005") && row("3001").textContent.includes("将移除") &&
+    row("3007").textContent.includes("新增备注"), "only differing UIDs have detail rows");
+  assert(row("3002").textContent.includes("原备注") && row("3002").textContent.includes("<b>新备注</b>") &&
+    !row("3002").querySelector("b") && !details.textContent.includes("保留标签"),
+    "preview uses the original reviewed bytes, renders text literally and omits unchanged tags");
+  assert(row("3003").querySelectorAll(".wfr-note-tag").map((n) => n.textContent).join() === "甲,乙,乙,甲" &&
+    !details.textContent.includes("保留备注") && !details.textContent.includes("时间不同") &&
+    row("3004").textContent.includes("2026-09-02") && row("3006").textContent.includes("无备注") &&
+    row("3006").textContent.includes("新标签"), "tag order, timestamp-only edits and cleared text remain distinguishable");
+  details.open = false;
+  await details.dispatch("toggle");
+  assert(!root.textContent.includes("原备注"), "closing the preview removes private content");
+  await findButton(root, "确认完整替换").click();
+  assert(root.textContent.includes("友人档案在预览之后已被修改") && !browser.writes.length,
+    "reading differences does not refresh the conflict token");
+
+  const many = notesState(Array.from({ length: 21 }, (_, i) => [String(4000 + i), "私人内容"]));
+  browser.storage.set(notesKey(OWNER), JSON.stringify(many));
+  for (const legacy of [fileV(1), fileV(2, { followerState: null })]) {
+    assert(!await preview(legacy) && root.textContent.includes("条友人档案将保持不变"),
+      "an uncovered domain has no replacement preview");
+  }
+  const cleared = await preview(v3File({ friendNotes: null }));
+  assert(cleared.textContent.includes("移除 21"), "explicit null removes all covered notes");
+  const pages = cleared.querySelector("details");
+  pages.open = true;
+  await pages.dispatch("toggle");
+  assert(pages.querySelectorAll("article").length === 20, "preview has a bounded first page");
+  await findButton(pages, "下一页").click();
+  assert(pages.querySelectorAll("article").length === 1 && pages.textContent.includes("4020") &&
+    pages.querySelector("article").contains(root.ownerDocument.activeElement),
+    "paging replaces the previous page and focuses its first difference");
+  tab.ownerUid = OTHER_OWNER;
+  await findButton(pages, "上一页").click();
+  assert(root.querySelector(".wfr-home") && !root.textContent.includes("私人内容") &&
+    !browser.writes.length && !browser.fetchCalls, "another owner cannot page through the preview");
+}
+
+async function lockedRestorePrivacy() {
+  const browser = createSharedBrowser();
+  setCurrent(browser);
+  const { tab, p, root } = restoreView(browser);
+  p.installRelationshipSync();
+  await p.restoreBackup();
+  const details = root.querySelector(".wfr-restore-notes").querySelector("details");
+  details.open = true;
+  await details.dispatch("toggle");
+  assert(root.textContent.includes("恢复前才写的备注"), "the user expanded the private comparison");
+  let privatePreviewRemoved = false;
+  onGrant(browser, NOTES_LOCK, 1, () => {
+    tab.ownerUid = OTHER_OWNER;
+    p.syncRelationshipOwner();
+    privatePreviewRemoved = p.shouldProtectPageUnload() && root.textContent.includes("正在恢复备份") &&
+      !root.contains(details) && !root.textContent.includes("恢复前才写的备注");
+  });
+  await findButton(root, "确认完整替换").click();
+  assert(privatePreviewRemoved && !browser.writes.length && !p.shouldProtectPageUnload(),
+    "switching accounts during a locked restore must not leave the previous owner's private comparison visible");
+}
+
+async function restoreVisibilityLock() {
+  for (const rollBack of [false, true]) {
+    const browser = createSharedBrowser();
+    setCurrent(browser);
+    const { p, root } = restoreView(browser);
+    const key = p.relationshipRestoreLockName(OWNER);
+    assert(key !== p.relationshipTaskLockName(OWNER) && key !== p.relationshipRestoreLockName(OTHER_OWNER),
+      "refresh and restore share an account-specific lock separate from scans");
+    if (rollBack) browser.writeBehavior = (key) => key === USAGE_KEY ? "throw" : undefined;
+    let refresh;
+    let observed;
+    const reader = restoreView(browser);
+    let preview;
+    let premature;
+    onGrant(browser, FOLLOWER_LOCK, 1, async () => {
+      refresh = browser.lockManager.request(key, { mode: "exclusive" }, () => {
+        observed = [radarKey(OWNER), followerKey(OWNER), notesKey(OWNER)].map((k) => stored(browser, k));
+      });
+      preview = reader.p.restoreBackup();
+      await tick();
+      premature = reader.root.querySelector(".wfr-restore-notes");
+    });
+    await p.restoreBackup();
+    await findButton(root, "确认完整替换").click();
+    await Promise.all([refresh, preview]);
+    const expected = rollBack ? [R_CURRENT, F_CURRENT, N_CURRENT] : [R_BACKUP, F_BACKUP, N_BACKUP];
+    assert(observed && observed.every((value, i) => value === expected[i]),
+      "a refresh requested between writes waits for the restore or rollback to finish");
+    assert(!premature && reader.root.querySelector(".wfr-restore-notes")?.textContent.includes(
+      rollBack ? "新增 2 · 修改 0 · 移除 1" : "完全相同 2"
+    ), "a second restore preview shows only the final committed or rolled-back state");
+  }
+}
+
+async function searchDuringRestore() {
+  for (const action of ["commit", "rollback", "resume", "close", "navigate", "switch", "late"]) {
+    const browser = createSharedBrowser();
+    setCurrent(browser);
+    const writer = restoreView(browser);
+    const listeners = new Map();
+    const timers = new Set();
+    const reader = restoreView(browser, {
+      GM_addValueChangeListener(key, callback) {
+        if (action === "resume" && listeners.size) throw new Error("storage notifications unavailable");
+        listeners.set(key, callback);
+        return key;
+      },
+      GM_removeValueChangeListener(key) { listeners.delete(key); },
+      setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+    });
+    const runTimers = () => {
+      const callbacks = [...timers];
+      timers.clear();
+      return Promise.all(callbacks.map((fn) => fn()));
+    };
+    reader.p.installRelationshipSync();
+    reader.p.showToolkitHome();
+    await tick();
+    if (action === "rollback") browser.writeBehavior = (key) => key === USAGE_KEY ? "throw" : undefined;
+    let release;
+    onGrant(browser, FOLLOWER_LOCK, 1, () => new Promise((resolve) => { release = resolve; }));
+    await writer.p.restoreBackup();
+    const restoring = findButton(writer.root, "确认完整替换").click();
+    await tick();
+    assert(release && stored(browser, radarKey(OWNER)) === R_BACKUP && stored(browser, followerKey(OWNER)) === F_CURRENT,
+      "the writer paused between two real restore writes");
+    const key = radarKey(OWNER);
+    if (action === "resume") {
+      assert(!listeners.size, "an unavailable manager removes partially registered listeners");
+      await reader.root.ownerDocument.dispatch("visibilitychange");
+    } else if (action !== "late") listeners.get(key)(key, R_CURRENT, R_BACKUP, true);
+    // Click both before the notification debounce fires and while it waits on the lock.
+    const notification = action === "rollback" ? null : runTimers();
+    const opening = reader.root.querySelector(".wfr-find-people").click();
+    await tick();
+    const early = reader.root.querySelector(".wfr-person-pick");
+    if (action === "late") listeners.get(key)(key, R_CURRENT, R_BACKUP, true);
+    if (action === "close") {
+      await reader.root.ownerDocument.dispatch("keydown", { key: "Escape", target: reader.root, stopPropagation() {} });
+    }
+    if (action === "navigate") reader.p.showUsageStatistics();
+    if (action === "switch") {
+      reader.tab.ownerUid = OTHER_OWNER;
+      reader.p.syncRelationshipOwner();
+    }
+    release();
+    await Promise.all([restoring, notification, opening, runTimers()]);
+    await tick();
+    assert(writer.root.textContent.includes(action === "rollback" ? "此前写入的全部数据均已回退" : "备份已恢复"),
+      "the writer completed the expected transaction");
+    assert(!early, `${action}: a search opened during restore must not combine old and new domains`);
+    const { root } = reader;
+    if (action === "close") assert(!root.querySelector(".wfr-overlay"), "a late search cannot reopen a closed panel");
+    else if (action === "navigate") assert(root.ownerDocument.getElementById("wfr-panel-title")?.textContent === "微博计步器",
+      "a late search cannot replace the new view");
+    else if (action === "switch") assert(!root.querySelector(".wfr-batch-view"),
+      "a late search cannot open a directory for the previous account");
+    else {
+      const names = Array.from(root.querySelectorAll(".wfr-person-pick"), (node) => node.querySelector("strong").textContent);
+      const expected = action === "rollback" ? ["current", "current", "UID 3003"] : ["backup", "backup", "UID 3001", "UID 3002"];
+      assert(names.sort().join() === expected.sort().join(), "the requested search resumes with the committed or rolled-back data");
+    }
+  }
+}
+
+async function switchHomeDuringRestore() {
+  const browser = createSharedBrowser();
+  setCurrent(browser, JSON.stringify({ ...radarState("current"), events: [] }));
+  browser.storage.set(notesKey(OTHER_OWNER), JSON.stringify(notesState([
+    ["4001", "甲"], ["4002", "乙"], ["4003", "丙"],
+  ], OTHER_OWNER)));
+  const writer = restoreView(browser);
+  // The reader was listening to the other account when the first write landed.
+  const { tab, p, root } = restoreView(browser, {
+    GM_addValueChangeListener(key) { return key; }, GM_removeValueChangeListener() {},
+  });
+  tab.ownerUid = OTHER_OWNER;
+  p.installRelationshipSync();
+  p.showToolkitHome();
+  await tick();
+  assert(root.textContent.includes("已保存 3 份档案"), "the reader starts on the other owner's home");
+  let release;
+  onGrant(browser, FOLLOWER_LOCK, 1, () => new Promise((resolve) => { release = resolve; }));
+  await writer.p.restoreBackup();
+  const restoring = findButton(writer.root, "确认完整替换").click();
+  await tick();
+  assert(release && stored(browser, radarKey(OWNER)) === R_BACKUP && stored(browser, notesKey(OWNER)) === N_CURRENT,
+    "the new owner's restore has only written radar data");
+  tab.ownerUid = OWNER;
+  await root.ownerDocument.dispatch("visibilitychange");
+  await tick();
+  const waiting = root.textContent;
+  release();
+  await restoring;
+  await tick();
+  assert(!waiting.includes("份档案") && !waiting.includes("未读事件"),
+    "switching owners hides the old home immediately without exposing intermediate counts");
+  assert(writer.root.textContent.includes("备份已恢复") && root.querySelector(".wfr-home") &&
+    root.textContent.includes("已保存 2 份档案"), "the reader reopens home with the new owner's committed data");
+}
+
+async function changedPreviewDomains() {
+  for (const [key, value, label] of [
+    [radarKey(OWNER), R_NEWER, "关系雷达数据"],
+    [followerKey(OWNER), F_NEWER, "粉丝快照"],
+    [REMOVAL_LOG_KEY, JSON.stringify(LOG_BACKUP), "粉丝移除记录"],
+    [PRESETS_KEY, JSON.stringify(PRESETS_BACKUP), "粉丝筛选方案"],
+    [VISITS_KEY, VISITS_BACKUP, "主页访问记录"],
+    [USAGE_KEY, JSON.stringify(USAGE_BACKUP), "使用统计"],
+  ]) {
+    const browser = createSharedBrowser();
+    setCurrent(browser);
+    const { p, root } = restoreView(browser);
+    await p.restoreBackup();
+    browser.storage.set(key, value);
+    await findButton(root, "确认完整替换").click();
+    assert(!browser.writes.length && stored(browser, key) === value && root.textContent.includes(label) &&
+      root.textContent.includes("本次恢复没有写入"),
+      `a stale ${label} preview must stop before any domain is overwritten`);
+  }
+}
+
 async function damagedValuesRoundTrip() {
   for (const failLast of [true, false]) {
     const browser = createSharedBrowser();
+    const radar = { damaged: [12] };
     const follower = { damaged: [42] };
     const notes = ["old"];
-    setCurrent(browser, R_CURRENT, follower, notes);
-    const { p, root } = restoreView(browser);
+    setCurrent(browser, radar, follower, notes);
+    // A userscript manager may return a fresh object for each read.
+    const { p, root } = restoreView(browser, { GM_getValue(key, fallback) {
+      return browser.storage.has(key) ? structuredClone(browser.storage.get(key)) : fallback;
+    } });
     if (failLast) {
       p.useFile(async () => ({ text: async () => v4File({ followerState: null, friendNotes: null }) }));
       browser.writeBehavior = (key) => key === USAGE_KEY ? "throw" : undefined;
     }
     await p.restoreBackup();
     const preview = root.textContent;
+    assert(preview.includes("关系雷达本地数据无法读取") && preview.includes("确认完整替换"),
+      "a readable damaged radar object can be reviewed before replacement");
+    assert(preview.includes("无法比较") && !root.querySelector(".wfr-restore-notes").querySelector("details"),
+      "unreadable local notes cannot be counted as an empty set of changes");
     await findButton(root, "确认完整替换").click();
     if (failLast) {
       assert(root.textContent.includes("此前写入的全部数据均已回退") &&
+        JSON.stringify(stored(browser, radarKey(OWNER))) === JSON.stringify(radar) &&
         JSON.stringify(stored(browser, followerKey(OWNER))) === JSON.stringify(follower) &&
         JSON.stringify(stored(browser, notesKey(OWNER))) === JSON.stringify(notes),
         "a verified rollback restores damaged values with their original types");
@@ -251,6 +513,20 @@ async function damagedValuesRoundTrip() {
     assert(preview.includes("当前友人档案数无法读取") && preview.includes("当前粉丝快照记录数无法读取"),
       "corrupt data is not previewed as absent");
   }
+  const browser = createSharedBrowser();
+  const radar = { broken: 1 };
+  setCurrent(browser, radar);
+  const { p, root } = restoreView(browser);
+  await p.restoreBackup();
+  browser.storage.set(radarKey(OWNER), JSON.stringify(radar));
+  await findButton(root, "确认完整替换").click();
+  assert(!browser.writes.length && root.textContent.includes("关系雷达数据在预览后已变化"),
+    "a string containing the same JSON is still a different stored value");
+
+  setCurrent(browser, { broken: NaN });
+  await p.restoreBackup();
+  assert(!root.textContent.includes("确认完整替换") && !browser.writes.length,
+    "a damaged object that would serialize identically to a different value cannot authorize replacement");
 }
 
 async function previewSurvivesExport() {
@@ -539,6 +815,12 @@ async function staleMeterCannotUndoRestore() {
 }
 
 (async () => {
+  await previewNoteDifferences();
+  await lockedRestorePrivacy();
+  await restoreVisibilityLock();
+  await searchDuringRestore();
+  await switchHomeDuringRestore();
+  await changedPreviewDomains();
   await damagedValuesRoundTrip();
   await pickingFileRechecksOwner();
   await largeFileDeclinedBeforeRead();
@@ -843,6 +1125,7 @@ async function staleMeterCannotUndoRestore() {
     [v4File({ usageState: { version: 2 } }), OWNER, "INVALID_USAGE_STATE"],
     [v4File({ profileVisits: { badUid: { count: 1, lastVisitedAt: T } } }), OWNER, "INVALID_PROFILE_VISITS"],
     [v3File({ friendNotes: notesState([["3001", "x"]], OTHER_OWNER) }), OWNER, "INVALID_FRIEND_NOTES"],
+    [v3File({ friendNotes: notesState([[OWNER, "不能为自己建档"]]) }), OWNER, "INVALID_FRIEND_NOTES"],
     [v3File({ friendNotes: { schemaVersion: 2, ownerUid: OWNER, notes: {} } }), OWNER, "INVALID_FRIEND_NOTES"],
     [v3File({ friendNotes: { schemaVersion: 1, ownerUid: OWNER } }), OWNER, "INVALID_FRIEND_NOTES"],
     [v3File({ friendNotes: "notes" }), OWNER, "INVALID_FRIEND_NOTES"],

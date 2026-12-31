@@ -611,31 +611,29 @@
     return storedEventsError(state.events, isValidFollowerStoredEvent, "INVALID_FOLLOWER_STATE");
   }
 
+  function followerStateFromRaw(raw, ownerUid) {
+    if (raw === null) return { ok: true, state: emptyFollowerState(ownerUid), raw: null };
+    if (typeof raw !== "string") {
+      return { ok: false, failureKind: "STORAGE_ERROR", reason: "FOLLOWER_STATE_NOT_STRING" };
+    }
+    const state = JSON.parse(raw);
+    const error = followerStateError(state, ownerUid);
+    if (error) {
+      return {
+        ok: false,
+        failureKind: "STORAGE_ERROR",
+        reason: error === "INVALID_FOLLOWER_STATE" ? "FOLLOWER_STATE_SCHEMA_INVALID" : error,
+      };
+    }
+    return { ok: true, state, raw };
+  }
+
   function loadFollowerState(ownerUid) {
     try {
-      const key = followerStorageKey(ownerUid);
-      const raw = GM_getValue(key, null);
-      if (raw === null || typeof raw === "undefined") {
-        return { ok: true, state: emptyFollowerState(ownerUid), raw: null };
-      }
-      if (typeof raw !== "string") {
-        return {
-          ok: false,
-          failureKind: "STORAGE_ERROR",
-          reason: "FOLLOWER_STATE_NOT_STRING",
-        };
-      }
-      const state = JSON.parse(raw);
-      const error = followerStateError(state, ownerUid);
-      if (error) {
-        return {
-          ok: false,
-          failureKind: "STORAGE_ERROR",
-          reason: error === "INVALID_FOLLOWER_STATE" ? "FOLLOWER_STATE_SCHEMA_INVALID" : error,
-        };
-      }
-      return { ok: true, state, raw };
+      const raw = GM_getValue(followerStorageKey(ownerUid), null);
+      return readPanelState("followers", ownerUid, raw ?? null, followerStateFromRaw);
     } catch (error) {
+      invalidatePanelState("followers");
       return {
         ok: false,
         failureKind: "STORAGE_ERROR",
@@ -706,6 +704,9 @@
       if (reserve) {
         if (!isCurrentOwner(ownerUid)) {
           return { ok: false, failureKind: "ACCOUNT_CHANGED_DURING_REMOVAL" };
+        }
+        if (latestSnapshot.requiresRemovalRefresh) {
+          return { ok: false, failureKind: "REMOVAL_SNAPSHOT_CHANGED" };
         }
         // Most requests in a batch see the exact state validated on opening.
         // Clearing event history changes those bytes without replacing the snapshot.
@@ -1078,6 +1079,13 @@
           }
         }
         const pendingBefore = loadFollowerRemovalPending(ownerAtStart.uid);
+        // A failed read can hide a confirmed removal. Preserve the baseline
+        // for retry. A readable but malformed record still takes the existing
+        // recovery path after a complete scan.
+        if (!pendingBefore.ok && !pendingBefore.malformed) {
+          return { ok: false, failureKind: "STORAGE_ERROR", reason: "REMOVAL_PENDING_UNREADABLE",
+            requestsMade: scan.requestsMade };
+        }
         const prepared = prepareSuccessfulFollowerUpdate(
           ownerAtStart.uid,
           fresh.state,
@@ -1114,7 +1122,7 @@
     );
     if (!committed.ok) return committed;
     const prepared = committed.prepared;
-    if (activeProfileContext) setTimeout(() => refreshActiveProfile(ownerAtStart.uid), 0);
+    notifyScanCommit(ownerAtStart.uid);
     return {
       ok: true,
       ownerUid: ownerAtStart.uid,

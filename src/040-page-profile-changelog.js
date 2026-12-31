@@ -1778,6 +1778,7 @@
       return {
         ok: true,
         count: nextRecord.count,
+        lastVisitedAt: visitedAt,
         previousVisitedAt: previous === null ? null : previous.lastVisitedAt,
       };
     } catch (error) {
@@ -1789,81 +1790,61 @@
     }
   }
 
-  function addProfileNameObservation(observations, name, observedAt, order) {
-    if (
-      typeof name !== "string" ||
-      name.trim() === "" ||
-      typeof observedAt !== "string" ||
-      !Number.isFinite(Date.parse(observedAt))
-    ) {
-      return;
-    }
-    observations.push({ name, observedAt, order });
-  }
-
+  // A directory needs one recent observation, one earliest date and the
+  // distinct names per person. Imported arrays can arrive out of order
+  // and include timestamps from different time zones.
   function createProfileLocalFactsAccumulator() {
     return {
-      names: [],
-      relationshipEvents: [],
-      evidenceTimes: [],
+      names: new Map(),
       order: 0,
+      eventCount: 0,
+      earliest: Infinity,
+      latest: -Infinity,
+      recent: null,
       currentName: null,
-      currentNameObservedAt: Number.NEGATIVE_INFINITY,
-      seenFriendSnapshot: false,
-      seenFollowerSnapshot: false,
+      currentAt: -Infinity,
+      fallbackName: null,
+      fallbackAt: -Infinity,
       finalized: null,
     };
   }
 
-  function observeAccumulatorName(acc, name, observedAt) {
-    addProfileNameObservation(acc.names, name, observedAt, acc.order);
-    acc.order += 1;
-    if (
-      typeof observedAt === "string" &&
-      Number.isFinite(Date.parse(observedAt))
-    ) {
-      acc.evidenceTimes.push(observedAt);
-    }
-  }
-
-  function observeAccumulatorCurrentName(acc, name, observedAt) {
-    const observedTime = Date.parse(observedAt);
-    if (
-      typeof name === "string" &&
-      name.trim() !== "" &&
-      Number.isFinite(observedTime) &&
-      observedTime > acc.currentNameObservedAt
-    ) {
+  function observeProfileName(acc, name, time, current) {
+    if (typeof name !== "string" || !name.trim() || !Number.isFinite(time)) return;
+    acc.earliest = Math.min(time, acc.earliest);
+    const seen = acc.names.get(name);
+    if (!seen || time < seen.time) acc.names.set(name, { name, time, order: acc.order++ });
+    if (current && time > acc.currentAt) {
       acc.currentName = name;
-      acc.currentNameObservedAt = observedTime;
+      acc.currentAt = time;
+    }
+    // A disappearance may be the only source of a name. The timestamp is
+    // when the account was missing, not when its name was last observed.
+    if (time >= acc.fallbackAt) {
+      acc.fallbackName = name;
+      acc.fallbackAt = time;
     }
   }
 
-  function observeFriendEventOnAccumulator(acc, event) {
-    acc.evidenceTimes.push(event.detectedAt);
-    acc.relationshipEvents.push({
-      observedAt: event.detectedAt,
-      label: EVENT_LABELS[event.type],
-    });
+  function observeProfileEvent(acc, event, observedAt, label) {
+    const time = Date.parse(observedAt);
+    acc.eventCount++;
+    acc.earliest = Math.min(time, acc.earliest);
+    if (time > acc.latest) {
+      acc.latest = time;
+      acc.recent = { observedAt, label };
+    }
     if (event.type === EVENT.SCREEN_NAME_CHANGED) {
-      observeAccumulatorName(acc, event.previous.screenName, event.detectedAt);
-      observeAccumulatorName(acc, event.current.screenName, event.detectedAt);
+      observeProfileName(acc, event.previous.screenName, time, false);
+      observeProfileName(acc, event.current.screenName, time, true);
     } else {
-      observeAccumulatorName(acc, event.displayName, event.detectedAt);
+      observeProfileName(acc, event.displayName, time, !isDisappearance(event));
     }
-  }
-
-  function observeFollowerEventOnAccumulator(acc, event) {
-    acc.evidenceTimes.push(event.observedAt);
-    acc.relationshipEvents.push({
-      observedAt: event.observedAt,
-      label: FOLLOWER_EVENT_LABELS[event.type],
-    });
-    observeAccumulatorName(acc, event.displayName, event.observedAt);
   }
 
   function emptyProfileLocalFacts() {
     return {
+      eventCount: 0,
       currentName: null,
       currentNameObservedAt: null,
       historicalNames: [],
@@ -1873,62 +1854,25 @@
   }
 
   function finalizeProfileLocalFactsAccumulator(acc) {
-    if (acc.finalized !== null) return acc.finalized;
-    acc.names.sort((left, right) => {
-      const timeDifference =
-        Date.parse(left.observedAt) - Date.parse(right.observedAt);
-      return timeDifference || left.order - right.order;
-    });
-    let currentName = acc.currentName;
-    let currentNameObservedAt = acc.currentNameObservedAt;
-    if (currentName === null && acc.names.length > 0) {
-      currentName = acc.names[acc.names.length - 1].name;
-      currentNameObservedAt = Date.parse(
-        acc.names[acc.names.length - 1].observedAt
-      );
-    }
-    const seenNames = new Set();
-    const historicalNames = [];
-    for (const observation of acc.names) {
-      if (
-        observation.name === currentName ||
-        seenNames.has(observation.name)
-      ) {
-        continue;
-      }
-      seenNames.add(observation.name);
-      historicalNames.push(observation.name);
-    }
-    acc.relationshipEvents.sort(
-      (left, right) =>
-        Date.parse(right.observedAt) - Date.parse(left.observedAt)
-    );
-    let minEvidenceMs = Number.POSITIVE_INFINITY;
-    for (const value of acc.evidenceTimes) {
-      const ms = Date.parse(value);
-      if (Number.isNaN(ms)) {
-        minEvidenceMs = Number.NaN;
-        break;
-      }
-      if (ms < minEvidenceMs) minEvidenceMs = ms;
-    }
-    const earliestLocalRecord = acc.evidenceTimes.length
-      ? new Date(minEvidenceMs).toISOString()
-      : null;
+    if (!acc) return emptyProfileLocalFacts();
+    if (acc.finalized) return acc.finalized;
+    const currentName = acc.currentName ?? acc.fallbackName;
+    const historicalNames = [...acc.names.values()]
+      .filter(({ name }) => name !== currentName)
+      .sort((a, b) => a.time - b.time || a.order - b.order)
+      .map(({ name }) => name);
     acc.finalized = {
+      eventCount: acc.eventCount,
       currentName,
-      // When the name above was recorded, so it is never presented as live.
-      currentNameObservedAt: Number.isFinite(currentNameObservedAt)
-        ? new Date(currentNameObservedAt).toISOString()
-        : null,
+      currentNameObservedAt: Number.isFinite(acc.currentAt) ? new Date(acc.currentAt).toISOString() : null,
       historicalNames,
-      earliestLocalRecord,
-      recentRelationshipEvent: acc.relationshipEvents[0] || null,
+      earliestLocalRecord: Number.isFinite(acc.earliest) ? new Date(acc.earliest).toISOString() : null,
+      recentRelationshipEvent: acc.recent,
     };
     return acc.finalized;
   }
 
-  function buildProfileLocalFactsIndex(friendState, followerState) {
+  function collectProfileLocalFacts(friendState, followerState, targetUid = null) {
     const buckets = new Map();
     const bucketFor = (uid) => {
       let bucket = buckets.get(uid);
@@ -1938,77 +1882,70 @@
       }
       return bucket;
     };
-    if (friendState && friendState.latestSnapshot) {
-      const snapshot = friendState.latestSnapshot;
+    function observeSnapshot(snapshot) {
+      if (!snapshot) return;
+      const at = Date.parse(snapshot.capturedAt);
       for (const record of snapshot.records) {
-        const acc = bucketFor(record.uid);
-        if (acc.seenFriendSnapshot) continue;
-        acc.seenFriendSnapshot = true;
-        observeAccumulatorCurrentName(acc, record.screenName, snapshot.capturedAt);
-        observeAccumulatorName(acc, record.screenName, snapshot.capturedAt);
+        if (targetUid !== null && record.uid !== targetUid) continue;
+        observeProfileName(bucketFor(record.uid), record.screenName, at, true);
       }
     }
-    if (friendState) {
-      for (const event of friendState.events) {
-        observeFriendEventOnAccumulator(bucketFor(event.subjectUid), event);
-      }
+    observeSnapshot(friendState?.latestSnapshot);
+    for (const event of friendState?.events || []) {
+      if (targetUid !== null && event.subjectUid !== targetUid) continue;
+      observeProfileEvent(bucketFor(event.subjectUid), event, event.detectedAt, EVENT_LABELS[event.type]);
     }
-    if (followerState && followerState.latestSnapshot) {
-      const snapshot = followerState.latestSnapshot;
-      for (const record of snapshot.records) {
-        const acc = bucketFor(record.uid);
-        if (acc.seenFollowerSnapshot) continue;
-        acc.seenFollowerSnapshot = true;
-        observeAccumulatorCurrentName(acc, record.screenName, snapshot.capturedAt);
-        observeAccumulatorName(acc, record.screenName, snapshot.capturedAt);
-      }
+    observeSnapshot(followerState?.latestSnapshot);
+    for (const event of followerState?.events || []) {
+      if (targetUid !== null && event.uid !== targetUid) continue;
+      observeProfileEvent(bucketFor(event.uid), event, event.observedAt, FOLLOWER_EVENT_LABELS[event.type]);
     }
-    if (followerState) {
-      for (const event of followerState.events) {
-        observeFollowerEventOnAccumulator(bucketFor(event.uid), event);
-      }
-    }
-    return {
+    return buckets;
+  }
+
+  function buildProfileLocalFactsIndex(friendState, followerState) {
+    const shared = panelCache && panelCache.radar?.state === friendState && panelCache.followers?.state === followerState;
+    if (shared && panelCache.facts) return panelCache.facts;
+    const buckets = collectProfileLocalFacts(friendState, followerState);
+    const index = {
+      matchingName(targetUid, needle) {
+        const bucket = buckets.get(targetUid);
+        if (!bucket || !needle) return null;
+        if (bucket.needle !== needle) {
+          bucket.needle = needle;
+          bucket.match = bucket.currentName?.toLowerCase().includes(needle) ? bucket.currentName : null;
+          if (!bucket.match) {
+            for (const name of bucket.names.keys()) {
+              if (name.toLowerCase().includes(needle)) {
+                bucket.match = name;
+                break;
+              }
+            }
+          }
+        }
+        return bucket.match;
+      },
+      currentName(targetUid) {
+        const bucket = buckets.get(targetUid);
+        return bucket?.currentName ?? bucket?.fallbackName ?? null;
+      },
+      eventCount(targetUid) {
+        return buckets.get(targetUid)?.eventCount || 0;
+      },
       get(targetUid) {
-        const acc = buckets.get(targetUid);
-        return acc
-          ? finalizeProfileLocalFactsAccumulator(acc)
-          : emptyProfileLocalFacts();
+        return finalizeProfileLocalFactsAccumulator(buckets.get(targetUid));
       },
     };
+    if (shared) panelCache.facts = index;
+    return index;
   }
 
   function deriveProfileLocalFacts(targetUid, friendState, followerState) {
-    const acc = createProfileLocalFactsAccumulator();
-    if (friendState && friendState.latestSnapshot) {
-      const snapshot = friendState.latestSnapshot;
-      const record = snapshot.records.find((entry) => entry.uid === targetUid);
-      if (record) {
-        observeAccumulatorCurrentName(acc, record.screenName, snapshot.capturedAt);
-        observeAccumulatorName(acc, record.screenName, snapshot.capturedAt);
-      }
+    if (panelCache?.facts && panelCache.radar.state === friendState && panelCache.followers.state === followerState) {
+      return panelCache.facts.get(targetUid);
     }
-    if (friendState) {
-      for (const event of friendState.events) {
-        if (event.subjectUid !== targetUid) continue;
-        observeFriendEventOnAccumulator(acc, event);
-      }
-    }
-    if (followerState && followerState.latestSnapshot) {
-      const snapshot = followerState.latestSnapshot;
-      const record = snapshot.records.find((entry) => entry.uid === targetUid);
-      if (record) {
-        observeAccumulatorCurrentName(acc, record.screenName, snapshot.capturedAt);
-        observeAccumulatorName(acc, record.screenName, snapshot.capturedAt);
-      }
-    }
-    if (followerState) {
-      for (const event of followerState.events) {
-        if (event.uid !== targetUid) continue;
-        observeFollowerEventOnAccumulator(acc, event);
-      }
-    }
-    return finalizeProfileLocalFactsAccumulator(acc);
+    const buckets = collectProfileLocalFacts(friendState, followerState, targetUid);
+    return finalizeProfileLocalFactsAccumulator(buckets.get(targetUid));
   }
 
   function loadProfileLocalFacts(ownerUid, targetUid) {
@@ -2192,6 +2129,73 @@
     if (target) target.focus();
   }
 
+  function longNicknameList(names) {
+    return names.length > 3 || names.join("、").length > 60;
+  }
+
+  function appendNicknamePages(container, names) {
+    const ownerUid = determineCurrentUid().uid;
+    const list = createElement("ul", null, "wfr-profile-name-list");
+    container.append(list);
+    const pages = Math.ceil(names.length / FRIEND_NOTES_PAGE_SIZE);
+    const prev = createFriendNoteButton("上一页");
+    const next = createFriendNoteButton("下一页");
+    const counter = createElement("span", null, "wfr-muted");
+    let page = 0;
+    function renderPage() {
+      const start = page * FRIEND_NOTES_PAGE_SIZE;
+      clearNode(list);
+      for (const name of names.slice(start, start + FRIEND_NOTES_PAGE_SIZE)) list.append(createElement("li", name));
+      list.scrollTop = 0;
+      prev.disabled = page === 0;
+      next.disabled = page + 1 >= pages;
+      counter.textContent = `${page + 1} / ${pages}`;
+    }
+    if (pages > 1) {
+      const nav = createElement("div", null, "wfr-name-pages");
+      counter.setAttribute("role", "status");
+      for (const [button, step] of [[prev, -1], [next, 1]]) {
+        button.setAttribute("aria-label", button.textContent + "昵称");
+        button.addEventListener("click", () => {
+          if (!isCurrentOwner(ownerUid)) {
+            clearNode(container);
+            if (container.tagName === "DETAILS") container.open = false;
+            else closeProfileNicknamePopover();
+            syncRelationshipOwner();
+            return;
+          }
+          page += step;
+          renderPage();
+          if (button.disabled) (button === next ? prev : next).focus();
+        });
+      }
+      nav.append(prev, counter, next);
+      container.append(nav);
+    }
+    renderPage();
+  }
+
+  function accountDisclosure(label, className, render) {
+    const ownerUid = determineCurrentUid().uid;
+    const details = createElement("details", null, className);
+    details.append(createElement("summary", label));
+    details.addEventListener("toggle", () => {
+      if (!details.open) {
+        while (details.children.length > 1) details.removeChild(details.children[1]);
+      } else if (!isCurrentOwner(ownerUid)) {
+        details.open = false;
+        clearNode(details);
+        syncRelationshipOwner();
+      } else if (details.children.length === 1) render(details);
+    });
+    return details;
+  }
+
+  function nicknameDisclosure(label, names) {
+    return accountDisclosure(`${label} · ${names.length} 个`, "wfr-alias-list",
+      (details) => appendNicknamePages(details, names));
+  }
+
   function openProfileNicknamePopover(trigger, names) {
     if (!trigger || !trigger.parentNode || !Array.isArray(names)) return false;
     closeProfileNicknamePopover();
@@ -2214,9 +2218,8 @@
     closeButton.type = "button";
     closeButton.setAttribute("aria-label", "关闭昵称列表");
     header.append(closeButton);
-    const list = createElement("ul", null, "wfr-profile-name-list");
-    for (const name of names) list.append(createElement("li", name));
-    popover.append(header, list);
+    popover.append(header);
+    appendNicknamePages(popover, names);
     trigger.parentNode.append(popover);
     trigger.setAttribute("aria-expanded", "true");
 
@@ -2290,6 +2293,7 @@
           closeProfileNicknamePopover(true);
           return;
         }
+        if (!isCurrentOwner(context.ownerUid)) return syncRelationshipOwner();
         openProfileNicknamePopover(trigger, facts.historicalNames);
       });
       row.append(trigger);
@@ -2402,15 +2406,28 @@
     }, 250);
   }
 
+  // The storage key covers every profile. A change to another UID must
+  // not turn this page's own visit into the displayed previous visit.
+  function changedProfileVisits(ownerUid) {
+    const context = activeProfileContext;
+    if (context?.ownerUid !== ownerUid) return;
+    const loaded = loadProfileVisits(ownerUid);
+    if (!loaded.ok) return;
+    const saved = loaded.visits[context.targetUid];
+    if (saved?.count === context.visit.count && saved?.lastVisitedAt === context.visit.lastVisitedAt) return;
+    return loaded.visits;
+  }
+
   function refreshActiveProfile(ownerUid, restoredVisits) {
+    const facts = refreshProfileFriendNoteHistory(ownerUid);
     const context = activeProfileContext;
     if (!context || context.ownerUid !== ownerUid || !isCurrentOwner(ownerUid) ||
         resolveProfileRouteTargetUid() !== context.targetUid) return;
-    context.facts = loadProfileLocalFacts(ownerUid, context.targetUid);
+    context.facts = facts || loadProfileLocalFacts(ownerUid, context.targetUid);
     if (restoredVisits !== undefined) {
       const visit = restoredVisits?.[context.targetUid];
       context.visit = visit
-        ? { ok: true, count: visit.count, previousVisitedAt: visit.lastVisitedAt }
+        ? { ok: true, count: visit.count, lastVisitedAt: visit.lastVisitedAt, previousVisitedAt: visit.lastVisitedAt }
         : { ok: false };
     }
     // Keep the route context: rebuilding it would record a second visit.
@@ -2611,12 +2628,32 @@
     }
   }
 
+  function appendNewYearGreeting(body, version) {
+    if (version !== NEW_YEAR_GREETING_VERSION || Date.now() >= NEW_YEAR_GREETING_END) return;
+    const greeting = createElement("div", null, "wfr-new-year");
+    for (let index = 0; index < 3; index += 1) {
+      const firework = createElement("i");
+      firework.setAttribute("aria-hidden", "true");
+      greeting.append(firework);
+    }
+    const cat = createElement("pre", NEW_YEAR_CAT);
+    cat.setAttribute("aria-hidden", "true");
+    greeting.append(
+      cat,
+      createElement("strong", "新年快乐")
+    );
+    body.append(greeting);
+    // The drawing is 251px wide with MS PGothic metrics; other fonts misalign it.
+    if (Math.abs(cat.offsetWidth - 251) > 12) cat.remove();
+  }
+
   function showBundledChangelog(version) {
     const changelog = getBundledChangelog(version);
     if (changelog === null) return false;
     let body;
     try {
       body = showPanel(`Weibo Toolkit v${version} 更新说明`);
+      appendNewYearGreeting(body, version);
       appendChangelogSections(body, changelog);
       const actions = createElement("div", null, "wfr-actions");
       const acknowledge = createElement(
